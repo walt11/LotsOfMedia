@@ -908,7 +908,7 @@
 			files = (
 				71632E5146092C4E0C51C6DE /* Assets.xcassets in Resources */,
 				D5F37B255C003DF4F705BDD3 /* LGPL-2.1.txt in Resources */,
-				0A2711190000000000000022 /* PrivacyInfo.xcprivacy in Resources */,
+				0A2711190000000000000012 /* PrivacyInfo.xcprivacy in Resources */,
 				30291E52726FECD9C01C8849 /* Localizable.xcstrings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -919,7 +919,7 @@
 			files = (
 				F5D05647171E32695C9343A3 /* Assets.xcassets in Resources */,
 				98B5404EE81CBDDBBA34D927 /* LGPL-2.1.txt in Resources */,
-				0A2711190000000000000012 /* PrivacyInfo.xcprivacy in Resources */,
+				0A2711190000000000000022 /* PrivacyInfo.xcprivacy in Resources */,
 				44F4AFAFA48A637FF3166E95 /* Localizable.xcstrings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
