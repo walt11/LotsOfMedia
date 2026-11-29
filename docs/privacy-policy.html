@@ -55,9 +55,9 @@ th{color:var(--sub);font-weight:600;text-transform:uppercase;letter-spacing:0.04
 footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-family:var(--mono);font-size:0.8rem;color:var(--sub);display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px}
 </style></head><body>
 <div class="wrap">
-  <p class="eyebrow">Privacy Policy — Effective November 27, 2026</p>
+  <p class="eyebrow">Privacy Policy — Effective November 29, 2026</p>
   <h1>How LotsOfMedia handles your data</h1>
-  <p class="dek">LotsOfMedia is an app for watching and listening to media on <strong>your own Plex or Jellyfin server</strong>. The app connects to Plex services, the media servers you choose, and Apple services used by optional features such as Siri. <strong>There is no LotsOfMedia server</strong>, app analytics, advertising, or in-app tracking.</p>
+  <p class="dek">LotsOfMedia is an app for watching and listening to media on <strong>your own Plex or Jellyfin server</strong>. The app connects to Plex services, the media servers you choose, and Apple services used by optional features such as Siri, and the National Weather Service if you enable Apple TV weather. <strong>There is no LotsOfMedia server</strong>, app analytics, advertising, or in-app tracking.</p>
 
   <div class="facts">
     <div class="facts-head">
@@ -79,6 +79,10 @@ footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-fa
     <div class="facts-row">
       <div class="k">Sent to your Plex or Jellyfin server<span class="indent">browsing, playback, progress, playlists and favorites you edit</span></div>
       <div class="v cond">As you use it</div>
+    </div>
+    <div class="facts-row">
+      <div class="k">Weather requests<span class="indent">city search goes to Apple; approximate coordinates go to the National Weather Service</span></div>
+      <div class="v cond">Optional on Apple TV</div>
     </div>
     <div class="facts-row">
       <div class="k">Downloads, offline progress &amp; settings<span class="indent">where they're stored</span></div>
@@ -137,7 +141,7 @@ footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-fa
       <li>No LotsOfMedia account and no LotsOfMedia server.</li>
       <li>No analytics, crash reporting, or usage-tracking code of any kind.</li>
       <li>No advertising identifiers, ad networks, or cross-app tracking.</li>
-      <li>No location, contacts, or health data.</li>
+      <li>No device location, contacts, or health data.</li>
     </ul>
   </section>
 
@@ -145,6 +149,7 @@ footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-fa
     <div class="sec-head"><span class="sec-num">§04</span><h2>Apple features</h2></div>
     <ul>
       <li><strong>Siri</strong> — if you allow it, you can say "Play &lt;playlist, artist, album or song&gt; in LotsOfMedia". Your voice is handled by Apple. The app gives Siri the names of your music playlists so it can recognize them.</li>
+      <li><strong>Apple TV weather</strong> is optional. When you search for a city or ZIP code, Apple’s place lookup receives the text you enter. LotsOfMedia saves the location you choose and a recent forecast on the Apple TV. The app sends approximate coordinates for that place to the <a href="https://www.weather.gov/privacy">National Weather Service</a> to look up forecasts and nearby weather observations. The weather service may log requests, including the originating IP address. You can turn off weather and clear the saved location in Settings.</li>
       <li><strong>CarPlay, AirPlay, the Lock Screen and the Dynamic Island</strong> show what's playing and download progress, using Apple's standard system features on your devices.</li>
     </ul>
     <p>These are governed by <a href="https://www.apple.com/legal/privacy/">Apple's privacy policy</a>.</p>
@@ -205,7 +210,7 @@ footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-fa
 
   <footer>
     <span>LotsOfMedia · net.jwalter.LotsOfMedia</span>
-    <span>Last updated November 27, 2026 · <a href="support.html">Support</a></span>
+    <span>Last updated November 29, 2026 · <a href="support.html">Support</a></span>
   </footer>
 </div>
 </body></html>
