@@ -1,4 +1,5 @@
 import SwiftUI
+import TVServices
 
 /// Apple TV app state: the Plex account, the chosen server and its connection.
 /// Built on the same Plex layer as the iPhone app (PlexAccount, ServerDirectory, ConnectionResolver).
@@ -22,6 +23,8 @@ final class TVSession {
     private(set) var homeUsersLoaded = false
     /// Bumped after playback or watch-state changes so pages reload.
     var contentVersion = 0
+    let homePins = TVHomePinStore()
+    let weather = TVWeatherStore()
     var selectedServerID: String? = UserDefaults.standard.string(forKey: "selectedServerID") {
         didSet {
             UserDefaults.standard.set(selectedServerID, forKey: "selectedServerID")
@@ -147,6 +150,7 @@ final class TVSession {
         status = .idle
         LiveTVStore.shared.clearSession()
         TopShelfSnapshot.clear()
+        TVTopShelfContentProvider.topShelfContentDidChange()
         TVSpotlight.shared.reset()
     }
 
@@ -221,6 +225,7 @@ final class TVSession {
         TVLiveNow.shared.stop()
         LiveTVStore.shared.clearSession()
         TopShelfSnapshot.clear()
+        TVTopShelfContentProvider.topShelfContentDidChange()
         TVSpotlight.shared.reset()
         api = nil
         sections = []
@@ -322,5 +327,127 @@ final class TVSession {
         guard let api else { return }
         if watched { try? await api.scrobble(item.ratingKey) } else { try? await api.unscrobble(item.ratingKey) }
         contentVersion += 1
+    }
+}
+
+
+// MARK: Home pins and Top Shelf
+
+extension TVSession {
+    var homePinScope: String? {
+        guard let api else { return nil }
+        let identity = api.isJellyfin ? selectedServer?.jellyfinUserID : user?.uuid
+        guard let identity, !identity.isEmpty else { return nil }
+        return TVHomePinStore.scope(server: api.serverID, user: identity)
+    }
+
+    var pinnedHomeItems: [TVHomePin] { homePins.settings(for: homePinScope).pins }
+    var showsPinsInTopShelf: Bool { homePins.settings(for: homePinScope).showsInTopShelf }
+
+    func toggleHomePin(_ pin: TVHomePin) {
+        guard status == .connected, let scope = homePinScope else { return }
+        homePins.toggle(pin, for: scope)
+        publishTopShelf()
+    }
+
+    func togglePinnedTopShelf() {
+        guard status == .connected, let scope = homePinScope else { return }
+        homePins.setTopShelf(!showsPinsInTopShelf, for: scope)
+        publishTopShelf()
+    }
+
+    func pinnedPlaylist(_ key: String) async -> PlexMetadata? {
+        guard let api, let scope = homePinScope,
+              let playlist = try? await api.metadata(key), playlist.kind == .playlist,
+              !Task.isCancelled, scope == homePinScope, api.token == self.api?.token else { return nil }
+        return playlist
+    }
+
+    func publishTopShelf(continueWatching watching: [PlexMetadata]? = nil) {
+        guard status == .connected, let api else { return }
+        let scope = homePinScope
+        let profile = api.isJellyfin ? nil : user?.uuid
+        let previous = TopShelfSnapshot.load()
+        let current = previous?.serverID == api.serverID && previous?.userID == profile && previous?.pinScope == scope
+        let watchingItems = watching.map { items in
+            items.prefix(10).map { item in
+                TopShelfSnapshot.Item(ratingKey: item.ratingKey, title: item.tvCardTitle,
+                                      subtitle: item.kind == .episode ? item.subtitleLine : Fmt.remaining(ms: item.duration, offset: item.viewOffset),
+                                      imageURL: imageURL(item.posterThumb, width: 600, height: 900), progress: item.progress)
+            }
+        } ?? (current ? previous?.items ?? [] : [])
+        let settings = homePins.settings(for: scope)
+        let pins = settings.showsInTopShelf ? settings.pins.prefix(12).map { pin in
+            TopShelfSnapshot.Pin(kind: pin.kind, key: pin.key, title: pin.title, subtitle: pin.subtitle,
+                                 imageURL: imageURL(pin.art, width: 640, height: 360))
+        } : []
+        TopShelfSnapshot(pins: pins, pinScope: scope, items: watchingItems, serverID: api.serverID, userID: profile,
+                         userName: canSwitchUsers ? currentHomeUser?.title ?? user?.title : nil, posterArt: true).save()
+        TVTopShelfContentProvider.topShelfContentDidChange()
+    }
+}
+
+struct TVHomePin: Codable, Equatable, Identifiable {
+    var kind: TopShelfSnapshot.PinKind
+    var key: String
+    var title: String
+    var subtitle: String? = nil
+    var art: String? = nil
+    var id: String { kind.rawValue + ":" + key }
+
+    static func library(_ section: PlexDirectory) -> Self {
+        Self(kind: .library, key: section.key, title: section.title, art: section.art ?? section.thumb)
+    }
+
+    static func playlist(_ item: PlexMetadata) -> Self {
+        Self(kind: .playlist, key: item.ratingKey, title: item.title, art: item.posterThumb ?? item.thumb)
+    }
+
+    static func channel(_ channel: LiveChannel) -> Self {
+        Self(kind: .channel, key: channel.id, title: channel.title, subtitle: channel.number, art: channel.thumb)
+    }
+}
+
+@MainActor @Observable
+final class TVHomePinStore {
+    struct Settings: Codable {
+        var pins: [TVHomePin] = []
+        var showsInTopShelf = false
+    }
+
+    @ObservationIgnored private let defaults: UserDefaults
+    private var profiles: [String: Settings]
+    private static let storageKey = "tv.homePins"
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        profiles = defaults.data(forKey: Self.storageKey)
+            .flatMap { try? JSONDecoder().decode([String: Settings].self, from: $0) } ?? [:]
+    }
+
+    static func scope(server: String, user: String) -> String { "\(server.utf8.count):\(server)\(user)" }
+
+    func settings(for scope: String?) -> Settings { scope.flatMap { profiles[$0] } ?? Settings() }
+
+    func toggle(_ pin: TVHomePin, for scope: String) {
+        guard !pin.key.isEmpty else { return }
+        var updated = settings(for: scope)
+        if let index = updated.pins.firstIndex(where: { $0.id == pin.id }) {
+            updated.pins.remove(at: index)
+        } else {
+            updated.pins.append(pin)
+        }
+        save(updated, for: scope)
+    }
+
+    func setTopShelf(_ enabled: Bool, for scope: String) {
+        var updated = settings(for: scope)
+        updated.showsInTopShelf = enabled
+        save(updated, for: scope)
+    }
+
+    private func save(_ settings: Settings, for scope: String) {
+        profiles[scope] = settings
+        if let data = try? JSONEncoder().encode(profiles) { defaults.set(data, forKey: Self.storageKey) }
     }
 }

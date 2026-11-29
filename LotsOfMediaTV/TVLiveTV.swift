@@ -207,6 +207,7 @@ struct TVLiveTVView: View {
     /// Press and hold a channel: favorite it, add it to collections, or watch.
     @ViewBuilder private func channelMenu(_ channel: LiveChannel) -> some View {
         Button { watch(channel) } label: { Label("Watch \(channel.title)", systemImage: "play.fill") }
+        TVHomePinButton(pin: .channel(channel))
         Button { live.toggleFavorite(channel) } label: {
             live.favoriteIDs.contains(channel.id) ? Label("Remove from Favorites", systemImage: "star.slash") : Label("Add to Favorites", systemImage: "star")
         }
@@ -1407,6 +1408,11 @@ final class TVLivePlaybackController: NSObject {
     private let session: TVSession
     private let onClose: () -> Void
     private var liveSession: LiveSession?
+    private var streamAPI: PlexServerAPI?
+    private let stallWatch = PlaybackStallWatch()
+    private var statusObservation: NSKeyValueObservation?
+    private var recoveryAttempts = 0
+    private var recoveryQuality: StreamingQuality?
     private var tuneTask: Task<Void, Never>?
     private var timeObserver: Any?
     private var lastReport = Date.distantPast
@@ -1446,7 +1452,7 @@ final class TVLivePlaybackController: NSObject {
         endSession()
     }
 
-    private func tune(_ ch: LiveChannel) {
+    private func tune(_ ch: LiveChannel, resolveRoute: Bool = false) {
         tuneTask?.cancel()
         channel = ch
         updateMenu()
@@ -1463,13 +1469,20 @@ final class TVLivePlaybackController: NSObject {
             return
         }
         #endif
-        guard let api = session.api, let dvr = live.dvr else { return }
+        guard let oldAPI = streamAPI ?? session.api, let dvr = live.dvr else { return }
         let previousEnd = ending
         tuneTask = Task {
             // The stream is tied to this device's identifier, so the old one must be fully
             // stopped first: a late stop would end the new stream (the server then answers 400).
             await previousEnd?.value
             do {
+                try Task.checkCancellation()
+                let api = resolveRoute ? ((try? await ConnectionResolver.playbackRoute(replacing: oldAPI)) ?? oldAPI) : oldAPI
+                try Task.checkCancellation()
+                guard ServerDirectory.shared.authorizes(api) else { throw URLError(.userAuthenticationRequired) }
+                streamAPI = api
+                let connection = ServerDirectory.shared.server(id: api.serverID)?.connections.first { $0.uri == api.baseURL.absoluteString }
+                let quality = recoveryQuality ?? TVVideoQuality.current(isRelay: connection?.relay ?? session.isRelayConnection)
                 var url: URL?
                 // Setting up the stream can fail once while the server is still letting go of the
                 // last one: stop it, wait a moment, and go through the whole sequence again.
@@ -1487,7 +1500,7 @@ final class TVLivePlaybackController: NSObject {
                         liveSession = s
                         live.rememberChannel(ch.id, serverID: api.serverID)
                         // The server ties the live stream to this device's client identifier.
-                        let streamURL = api.liveStreamURL(session: s, sessionID: PlexClient.identifier, quality: .original, isLocal: session.isLocalConnection)
+                        let streamURL = api.liveStreamURL(session: s, sessionID: PlexClient.identifier, quality: quality, isLocal: connection?.local ?? session.isLocalConnection)
                         try await api.liveDecision(streamURL: streamURL)
                         try await api.waitForLiveSegments(streamURL: streamURL)
                         url = streamURL
@@ -1506,6 +1519,20 @@ final class TVLivePlaybackController: NSObject {
                 item.externalMetadata = metadata()
                 item.preferredForwardBufferDuration = 6
                 player.replaceCurrentItem(with: item)
+                stallWatch.start(position: { [weak self, weak item] in
+                    guard let self, let item, self.player.currentItem === item,
+                          UIApplication.shared.applicationState != .background,
+                          self.player.timeControlStatus != .paused else { return nil }
+                    let time = item.currentTime().seconds
+                    return time.isFinite ? time : 0
+                }, stalled: { [weak self] in self?.recoverLive() })
+                statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self, weak item] _, change in
+                    guard change.newValue == .failed else { return }
+                    Task { @MainActor in
+                        guard let self, let item, self.player.currentItem === item else { return }
+                        self.recoverLive()
+                    }
+                }
                 player.play()
                 // Finished tuning after the app was left.
                 if UIApplication.shared.applicationState == .background { TVLiveNow.shared.holdForBackground() }
@@ -1522,6 +1549,8 @@ final class TVLivePlaybackController: NSObject {
         guard ch.id != channel.id else { return }
         previousChannel = channel
         endSession()
+        recoveryAttempts = 0
+        recoveryQuality = nil
         tune(ch)
         onChannelChange?(ch)
     }
@@ -1551,15 +1580,35 @@ final class TVLivePlaybackController: NSObject {
     }
 
     /// Stops the server's stream; the next tune waits for this to finish.
-    private func endSession() {
+    private func endSession(resolveRoute: Bool = false) {
         tuneTask?.cancel()
+        stallWatch.cancel()
+        statusObservation = nil
+        let time = player.currentTime().seconds
         player.replaceCurrentItem(with: nil)
-        guard let s = liveSession, let api = session.api else { return }
+        guard let s = liveSession, let api = streamAPI else { return }
         liveSession = nil
         ending = Task {
-            try? await api.timeline(ratingKey: s.ratingKey, key: s.path, state: "stopped", timeMs: 0, durationMs: nil, sessionID: PlexClient.identifier)
-            await api.stopTranscode(sessionID: PlexClient.identifier)
+            let route = resolveRoute ? ((try? await ConnectionResolver.playbackRoute(replacing: api)) ?? api) : api
+            let ms = time.isFinite ? Int(time * 1000) : 0
+            try? await route.timeline(ratingKey: s.ratingKey, key: s.path, state: "stopped",
+                                      timeMs: ms, durationMs: nil, sessionID: PlexClient.identifier, timeout: 2)
+            await route.stopTranscode(sessionID: PlexClient.identifier)
         }
+    }
+
+    private func recoverLive() {
+        guard !stopped else { return }
+        guard recoveryAttempts < 3 else {
+            endSession()
+            showError("The live stream stopped. Try again when the connection improves.")
+            return
+        }
+        recoveryAttempts += 1
+        let activeQuality = recoveryQuality ?? TVVideoQuality.current(isRelay: session.isRelayConnection)
+        recoveryQuality = activeQuality.lowerForStall
+        endSession(resolveRoute: true)
+        tune(channel, resolveRoute: true)
     }
 
     /// Keeps the server's live session alive.
@@ -1608,7 +1657,7 @@ final class TVLivePlaybackController: NSObject {
         }
         #endif
         updateJumpToLive()
-        guard let s = liveSession, let api = session.api, Date().timeIntervalSince(lastReport) >= 10 else { return }
+        guard let s = liveSession, let api = streamAPI, Date().timeIntervalSince(lastReport) >= 10 else { return }
         lastReport = Date()
         let t = player.currentTime().seconds
         let ms = t.isFinite ? Int(t * 1000) : 0

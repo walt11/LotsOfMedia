@@ -85,12 +85,14 @@ struct PlexServerAPI: Sendable {
     }
 
     func container(_ path: String, query: [URLQueryItem] = [], method: String = "GET",
-                   headers: [String: String] = [:]) async throws -> PlexContainer {
-        // Library browsing is cached so it keeps working offline.
+                   headers: [String: String] = [:], cachedFirst: Bool = false) async throws -> PlexContainer {
+        // Stale data remains available offline. Callers that prefer speed can use a recent response.
         let cacheKey = LibraryCache.isCacheable(path: path, method: method)
             ? LibraryCache.key(serverID: serverID, token: token, path: path, query: query) : nil
-        if let cacheKey, LibraryCache.isOffline, let cached = LibraryCache.read(cacheKey) {
-            return try Self.decodeContainer(cached)
+        if let cacheKey, (LibraryCache.isOffline || cachedFirst),
+           let cached = LibraryCache.read(cacheKey, maxAge: LibraryCache.isOffline ? nil : 15 * 60),
+           let decoded = try? Self.decodeContainer(cached) {
+            return decoded
         }
         let data: Data
         let cacheGeneration = LibraryCache.generation
@@ -104,6 +106,10 @@ struct PlexServerAPI: Sendable {
         }
         let decoded = try Self.decodeContainer(data)
         if let cacheKey, !data.isEmpty { LibraryCache.write(data, key: cacheKey, generation: cacheGeneration) }
+        if cacheKey != nil || (path == "/hubs/search" && method == "GET" && !LibraryCache.requireFresh) {
+            LibraryCache.index(decoded.metadata + decoded.hubs.flatMap(\.metadata),
+                               serverID: serverID, token: token, generation: cacheGeneration)
+        }
         return decoded
     }
 
@@ -112,11 +118,19 @@ struct PlexServerAPI: Sendable {
         return try JSONDecoder().decode(PlexResponse.self, from: data).MediaContainer
     }
 
-    func page(_ path: String, start: Int, size: Int, query: [URLQueryItem] = []) async throws -> PlexContainer {
+    func page(_ path: String, start: Int, size: Int, query: [URLQueryItem] = [], cachedFirst: Bool = false) async throws -> PlexContainer {
         try await container(path, query: query + [
             URLQueryItem(name: "X-Plex-Container-Start", value: "\(start)"),
             URLQueryItem(name: "X-Plex-Container-Size", value: "\(size)"),
-        ])
+        ], cachedFirst: cachedFirst)
+    }
+
+    /// A saved response without a request. Used to populate CarPlay during server discovery.
+    func cachedContainer(_ path: String) async -> PlexContainer? {
+        let key = LibraryCache.key(serverID: serverID, token: token, path: path, query: [])
+        return await Task.detached(priority: .utility) {
+            LibraryCache.read(key).flatMap { try? Self.decodeContainer($0) }
+        }.value
     }
 
     // MARK: Library
@@ -145,13 +159,13 @@ struct PlexServerAPI: Sendable {
         try await container("/hubs/sections/\(sectionKey)", query: [URLQueryItem(name: "count", value: "20")]).hubs
     }
 
-    func metadata(_ ratingKey: String) async throws -> PlexMetadata? {
+    func metadata(_ ratingKey: String, cachedFirst: Bool = false) async throws -> PlexMetadata? {
         try await container("/library/metadata/\(ratingKey)", query: [
             URLQueryItem(name: "includeExtras", value: "0"),
             URLQueryItem(name: "includeOnDeck", value: "1"),
             URLQueryItem(name: "includeMarkers", value: "1"),
             URLQueryItem(name: "includeChapters", value: "1"),
-        ]).metadata.first
+        ], cachedFirst: cachedFirst).metadata.first
     }
 
     // MARK: Subtitles
@@ -181,8 +195,8 @@ struct PlexServerAPI: Sendable {
         try await data("/library/metadata/\(ratingKey)/subtitles", query: q, method: "PUT", timeout: 30)
     }
 
-    func children(_ ratingKey: String) async throws -> [PlexMetadata] {
-        try await container("/library/metadata/\(ratingKey)/children").metadata
+    func children(_ ratingKey: String, cachedFirst: Bool = false) async throws -> [PlexMetadata] {
+        try await container("/library/metadata/\(ratingKey)/children", cachedFirst: cachedFirst).metadata
     }
 
     func allLeaves(_ ratingKey: String) async throws -> [PlexMetadata] {
@@ -243,6 +257,10 @@ struct PlexServerAPI: Sendable {
             ]).metadata) ?? []
         }
         return found
+    }
+
+    func cachedSearch(_ query: String) async -> [PlexHub] {
+        await LibraryCache.search(query, serverID: serverID, token: token)
     }
 
     func search(_ query: String) async throws -> [PlexHub] {
@@ -318,7 +336,7 @@ struct PlexServerAPI: Sendable {
     // MARK: Play state
 
     func timeline(ratingKey: String, key: String?, state: String, timeMs: Int, durationMs: Int?,
-                  sessionID: String) async throws {
+                  sessionID: String, timeout: TimeInterval = 10) async throws {
         var q = [
             URLQueryItem(name: "ratingKey", value: ratingKey),
             URLQueryItem(name: "key", value: key ?? "/library/metadata/\(ratingKey)"),
@@ -327,7 +345,7 @@ struct PlexServerAPI: Sendable {
             URLQueryItem(name: "identifier", value: "com.plexapp.plugins.library"),
         ]
         if let durationMs { q.append(URLQueryItem(name: "duration", value: "\(durationMs)")) }
-        try await data("/:/timeline", query: q, headers: ["X-Plex-Session-Identifier": sessionID], timeout: 10)
+        try await data("/:/timeline", query: q, headers: ["X-Plex-Session-Identifier": sessionID], timeout: timeout)
     }
 
     func setProgress(ratingKey: String, timeMs: Int) async throws {
@@ -368,11 +386,11 @@ struct PlexServerAPI: Sendable {
     }
 
     /// Persist audio/subtitle choice on the server (used by the transcoder and other clients).
-    func selectStreams(partID: Int, audioStreamID: Int?, subtitleStreamID: Int?) async throws {
+    func selectStreams(partID: Int, audioStreamID: Int?, subtitleStreamID: Int?, timeout: TimeInterval = 20) async throws {
         var q = [URLQueryItem(name: "allParts", value: "1")]
         if let audioStreamID { q.append(URLQueryItem(name: "audioStreamID", value: "\(audioStreamID)")) }
         if let subtitleStreamID { q.append(URLQueryItem(name: "subtitleStreamID", value: "\(subtitleStreamID)")) }
-        try await data("/library/parts/\(partID)", query: q, method: "PUT")
+        try await data("/library/parts/\(partID)", query: q, method: "PUT", timeout: timeout)
     }
 
     func stopTranscode(sessionID: String) async {

@@ -1,7 +1,7 @@
 import Foundation
 
 enum StreamingQuality: String, CaseIterable, Identifiable {
-    case original, q20, q12, q8, q4, q2, q1
+    case original, q20, q12, q8, q4, q2, q1, q05, q025, q015
     var id: String { rawValue }
 
     var label: String {
@@ -13,6 +13,9 @@ enum StreamingQuality: String, CaseIterable, Identifiable {
         case .q4: return "720p · 4 Mbps"
         case .q2: return "720p · 2 Mbps"
         case .q1: return "480p · 1 Mbps"
+        case .q05: return "360p · 500 kbps"
+        case .q025: return "240p · 250 kbps"
+        case .q015: return "144p · 150 kbps"
         }
     }
 
@@ -25,6 +28,9 @@ enum StreamingQuality: String, CaseIterable, Identifiable {
         case .q4: return 4_000
         case .q2: return 2_000
         case .q1: return 1_000
+        case .q05: return 500
+        case .q025: return 250
+        case .q015: return 150
         }
     }
 
@@ -33,8 +39,61 @@ enum StreamingQuality: String, CaseIterable, Identifiable {
         case .original, .q20, .q12, .q8: return "1920x1080"
         case .q4, .q2: return "1280x720"
         case .q1: return "854x480"
+        case .q05: return "640x360"
+        case .q025: return "426x240"
+        case .q015: return "256x144"
         }
     }
+
+    var lowVideoAudioBitrate: Int? { (bitrate ?? Int.max) <= 500 ? 64 : nil }
+
+    /// Leave space for audio, segment size variation and competing traffic.
+    static func limited(_ selected: Self, to cap: Self) -> Self {
+        (selected.bitrate ?? Int.max) > (cap.bitrate ?? Int.max) ? cap : selected
+    }
+
+    var lowerForStall: Self {
+        switch self {
+        case .original, .q20, .q12, .q8: return .q4
+        case .q4, .q2: return .q1
+        case .q1: return .q05
+        case .q05: return .q025
+        case .q025, .q015: return .q015
+        }
+    }
+}
+
+/// Detects prolonged buffering even when the player has no terminal error.
+@MainActor
+final class PlaybackStallWatch {
+    private var task: Task<Void, Never>?
+
+    func start(position: @escaping @MainActor () -> Double?, stalled: @escaping @MainActor () -> Void) {
+        cancel()
+        task = Task {
+            var lastPosition: Double?
+            let clock = ContinuousClock()
+            var lastProgress = clock.now
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let sample = position() else {
+                    lastPosition = nil
+                    lastProgress = clock.now
+                    continue
+                }
+                if lastPosition.map({ abs(sample - $0) >= 0.2 }) ?? true {
+                    lastPosition = sample
+                    lastProgress = clock.now
+                } else if clock.now - lastProgress >= .seconds(12) {
+                    stalled()
+                    return
+                }
+            }
+        }
+    }
+
+    func cancel() { task?.cancel(); task = nil }
+    deinit { task?.cancel() }
 }
 
 /// Playback speeds offered for video (both players, iPhone and Apple TV).
@@ -154,7 +213,7 @@ enum PlaybackDecider {
     /// video (sidecar text is drawn by the app instead).
     static func transcodeURL(api: PlexServerAPI, item: PlexMetadata, quality: StreamingQuality, sessionID: String,
                              isLocal: Bool, music: Bool = false, musicBitrate: Int = 0, burnSubtitleID: Int? = nil,
-                             allowHEVC: Bool = true) -> URL {
+                             allowHEVC: Bool = true, isCellular: Bool = false) -> URL {
         if api.isJellyfin {
             return JellyfinBridge.transcodeURL(api: api, item: item, quality: quality, sessionID: sessionID, music: music,
                                                musicBitrate: musicBitrate, burnSubtitleID: burnSubtitleID, allowHEVC: allowHEVC)
@@ -172,7 +231,7 @@ enum PlaybackDecider {
             URLQueryItem(name: "subtitles", value: burnSubtitleID == nil ? "none" : "burn"),
             URLQueryItem(name: "subtitleSize", value: "100"),
             URLQueryItem(name: "audioBoost", value: "100"),
-            URLQueryItem(name: "location", value: isLocal ? "lan" : "wan"),
+            URLQueryItem(name: "location", value: isCellular ? "cellular" : (isLocal ? "lan" : "wan")),
             URLQueryItem(name: "session", value: sessionID),
             URLQueryItem(name: "X-Plex-Session-Identifier", value: sessionID),
             URLQueryItem(name: "X-Plex-Client-Profile-Extra", value: streamingProfile(hevc: allowHEVC)),
@@ -181,9 +240,23 @@ enum PlaybackDecider {
         if music && musicBitrate > 0 {
             q.removeAll { ["directStream", "directStreamAudio"].contains($0.name) }
             q += [URLQueryItem(name: "directStream", value: "0"), URLQueryItem(name: "directStreamAudio", value: "0"),
+                  URLQueryItem(name: "musicBitrate", value: "\(musicBitrate)"),
                   URLQueryItem(name: "audioBitrate", value: "\(musicBitrate)"), URLQueryItem(name: "maxAudioBitrate", value: "\(musicBitrate)")]
         }
         if let bitrate = quality.bitrate {
+            if !music {
+                q.removeAll { $0.name == "directStream" }
+                q.append(URLQueryItem(name: "directStream", value: "0"))
+                if let audio = quality.lowVideoAudioBitrate {
+                    q.removeAll { $0.name == "directStreamAudio" }
+                    q += [
+                        URLQueryItem(name: "directStreamAudio", value: "0"),
+                        URLQueryItem(name: "maxAudioBitrate", value: "\(audio)"),
+                        URLQueryItem(name: "audioBitrate", value: "\(audio)"),
+                        URLQueryItem(name: "maxAudioChannels", value: "2"),
+                    ]
+                }
+            }
             q += [
                 URLQueryItem(name: "maxVideoBitrate", value: "\(bitrate)"),
                 URLQueryItem(name: "videoBitrate", value: "\(bitrate)"),

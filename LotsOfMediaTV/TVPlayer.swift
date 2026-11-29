@@ -100,7 +100,12 @@ final class TVPlaybackController: NSObject {
     private var upNextHidden = false
     private var upNextCountdown = TVUpNextCountdown()
     private let session: TVSession
-    private let playbackAPI: PlexServerAPI?
+    private var playbackAPI: PlexServerAPI?
+    private let stallWatch = PlaybackStallWatch()
+    private var recoveryTask: Task<Void, Never>?
+    private var recoveryQuality: StreamingQuality?
+    private var recoveryAttempts = 0
+    private var opening = false
     private let onFinish: () -> Void
     private var index: Int
     private let resumeFirst: Bool
@@ -117,10 +122,8 @@ final class TVPlaybackController: NSObject {
     private var loadID = UUID()
     private var statusObservation: NSKeyValueObservation?
     /// Compatible playback (a server conversion) was already tried for this item.
-    private var triedCompatible = false
     /// A conversion that stopped (the server ends one left paused or while the app was away)
     /// was already restarted once for this item.
-    private var restartedConversion = false
     /// The current stream opened at least once; a conversion that fails before then is retried as H.264.
     private var streamOpened = false
     private var avoidHEVC = false
@@ -165,6 +168,8 @@ final class TVPlaybackController: NSObject {
 
     func stop() {
         guard !stopped else { return }
+        stallWatch.cancel()
+        recoveryTask?.cancel()
         stopped = true
         player.pause()
         awakeObservation = nil
@@ -195,24 +200,27 @@ final class TVPlaybackController: NSObject {
     }
 
     /// `startAtMs` restarts at a given point (after a failure); `compatible` asks the server to convert.
-    private func load(_ i: Int, resume: Bool, startAtMs: Int? = nil, compatible: Bool = false) async {
+    private func load(_ i: Int, resume: Bool, startAtMs: Int? = nil, compatible: Bool = false, previousAPI: PlexServerAPI? = nil) async {
         guard !stopped, let api = playbackAPI, queue.indices.contains(i) else { return onFinish() }
+        stallWatch.cancel()
+        recoveryTask?.cancel()
+        recoveryTask = nil
         let id = UUID()
         loadID = id
-        if i != index || current == nil { triedCompatible = false; restartedConversion = false; avoidHEVC = false }
+        let newItem = i != index || current == nil
+        if newItem { recoveryAttempts = 0; recoveryQuality = nil; avoidHEVC = false }
+        var loaded = newItem ? queue[i] : (current ?? queue[i])
         index = i
-        var loaded = ((try? await api.metadata(queue[i].ratingKey)) ?? queue[i]).usingPlaybackVersion(of: queue[i])
+        if loaded.primaryPart?.key == nil, let fresh = try? await api.metadata(loaded.ratingKey, cachedFirst: true) {
+            loaded = fresh.usingPlaybackVersion(of: loaded)
+        }
         guard !stopped, id == loadID else { return }
         // The remembered languages, set on the server first so a conversion uses them too.
         let scope = TVLanguagePreference.scope(session: session)
         languageScope = scope
-        if loaded.isPlayableVideo, let partID = loaded.primaryPart?.id,
-           let change = LanguagePreference.change(for: loaded.primaryPart, audio: TVLanguagePreference.audio(scope: scope),
+        if loaded.isPlayableVideo, let change = LanguagePreference.change(for: loaded.primaryPart, audio: TVLanguagePreference.audio(scope: scope),
                                                   subtitle: TVLanguagePreference.subtitle(scope: scope)) {
-            try? await api.selectStreams(partID: partID, audioStreamID: change.audioStreamID, subtitleStreamID: change.subtitleStreamID)
-            let key = loaded.ratingKey
-            let fresh = (try? await LibraryCache.$requireFresh.withValue(true) { try await api.metadata(key) }) ?? nil
-            if let fresh { loaded = fresh.usingPlaybackVersion(of: queue[i]) }
+            loaded = await api.playbackSelection(loaded, applying: change)
             guard !stopped, id == loadID else { return }
         }
         let item = loaded
@@ -221,7 +229,7 @@ final class TVPlaybackController: NSObject {
         let previousSession = sessionID, wasTranscoding = transcoding
         sessionID = UUID().uuidString
         // A conversion being replaced (a retry) is ended on the server.
-        if wasTranscoding, startAtMs != nil { Task { await api.stopTranscode(sessionID: previousSession) } }
+        if wasTranscoding, startAtMs != nil { Task { await (previousAPI ?? api).stopTranscode(sessionID: previousSession) } }
         upNext = nil; upNextHidden = false; upNextCountdown.reset(); actionsShown = nil
         viewController?.contextualActions = []
         Task { [queue, index] in
@@ -230,22 +238,26 @@ final class TVPlaybackController: NSObject {
         }
         // A subtitle Apple's player can't draw (an external file, PGS…) is burned in by the server.
         let burn = TVPlaybackReporting.burnSubtitleID(for: item)
-        let quality: StreamingQuality = item.kind == .track ? .original : TVVideoQuality.current(isRelay: session.isRelayConnection)
+        let quality: StreamingQuality = item.kind == .track ? .original : (recoveryQuality ?? TVVideoQuality.current(isRelay: session.isRelayConnection))
+        let isLocal = ServerDirectory.shared.server(id: api.serverID)?.connections
+            .first { $0.uri == api.baseURL.absoluteString }?.local ?? session.isLocalConnection
         let direct = !compatible && PlaybackDecider.shouldDirectPlay(item, quality: quality) && burn == nil
         let url = direct ? PlaybackDecider.directURL(api: api, item: item)
             : PlaybackDecider.transcodeURL(api: api, item: item, quality: quality, sessionID: sessionID,
-                                           isLocal: session.isLocalConnection, music: item.kind == .track, burnSubtitleID: burn,
+                                           isLocal: isLocal, music: item.kind == .track, burnSubtitleID: burn,
                                            allowHEVC: !avoidHEVC)
         guard let url else { return onFinish() }
         transcoding = !direct
 
         let avItem = AVPlayerItem(url: url)
+        opening = true
         avItem.externalMetadata = metadata(for: item, artwork: nil)
         player.replaceCurrentItem(with: avItem)
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: avItem, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.itemEnded() }
         }
+        watch(avItem)
         // A failed stream recovers instead of leaving a stuck player.
         streamOpened = false
         statusObservation = avItem.observe(\.status) { [weak self] item, _ in
@@ -276,15 +288,26 @@ final class TVPlaybackController: NSObject {
         }
         // Closed (or replaced by a newer load) while seeking: don't start playing again.
         guard !stopped, id == loadID, player.currentItem === avItem else { return }
+        opening = false
         player.play()
         // Finished loading after the app was left.
         if UIApplication.shared.applicationState == .background { player.pause() }
         lastReport = .distantPast
 
-        // Chapters in the player's info panel, each with its picture (or the preview frame there).
-        if item.isPlayableVideo, !item.chapters.isEmpty {
-            Task { [session] in
-                let groups = await TVChapterMarkers.groups(for: item, api: api, session: session)
+        // Load markers and chapter artwork without holding up the stream.
+        if item.isPlayableVideo {
+            Task {
+                var details = item
+                if details.markers.isEmpty || details.chapters.isEmpty,
+                   let fresh = try? await api.metadata(item.ratingKey) {
+                    guard !stopped, loadID == id, player.currentItem === avItem else { return }
+                    details.markers = fresh.markers
+                    details.chapters = fresh.chapters
+                    current?.markers = fresh.markers
+                    current?.chapters = fresh.chapters
+                }
+                guard !details.chapters.isEmpty else { return }
+                let groups = await TVChapterMarkers.groups(for: details, api: api, session: session)
                 if player.currentItem === avItem, !groups.isEmpty { avItem.navigationMarkerGroups = groups }
             }
         }
@@ -329,26 +352,57 @@ final class TVPlaybackController: NSObject {
 
     /// The original file failed: try once more as a server conversion at the same point. If that
     /// fails too, say so and offer to try again.
-    private func playbackFailed(_ error: Error?) {
-        guard !stopped, current != nil else { return }
-        let position = currentMs > 0 ? currentMs : requestedStartMs
-        // A conversion the server ended (paused a long time, or the app was away): start a new one
-        // at the same point, quietly, once.
-        if transcoding && !restartedConversion {
-            restartedConversion = true
-            if !streamOpened { avoidHEVC = true }
-            Task { await load(index, resume: false, startAtMs: position, compatible: true) }
+    private func watch(_ item: AVPlayerItem) {
+        stallWatch.start(position: { [weak self, weak item] in
+            guard let self, let item, self.player.currentItem === item,
+                  UIApplication.shared.applicationState != .background,
+                  self.opening || self.player.timeControlStatus != .paused else { return nil }
+            let time = item.currentTime().seconds
+            return time.isFinite ? time : 0
+        }, stalled: { [weak self] in self?.playbackFailed(nil, stalled: true) })
+    }
+
+    private func playbackFailed(_ error: Error?, stalled: Bool = false) {
+        guard !stopped, current != nil, recoveryTask == nil else { return }
+        stallWatch.cancel()
+        let position = opening ? requestedStartMs : currentMs
+        if recoveryAttempts < 4, let oldAPI = playbackAPI {
+            let cap = recoveryQuality ?? TVVideoQuality.current(isRelay: session.isRelayConnection)
+            let retryQuality = stalled || recoveryAttempts > 0 ? cap.lowerForStall : cap
+            if transcoding && !streamOpened { avoidHEVC = true }
+            let id = loadID
+            recoveryAttempts += 1
+            recoveryTask = Task { [weak self] in
+                let route = (try? await ConnectionResolver.playbackRoute(replacing: oldAPI)) ?? oldAPI
+                guard let self, !Task.isCancelled, !self.stopped, self.loadID == id else { return }
+                self.recoveryTask = nil
+                if stalled, !self.opening, self.player.timeControlStatus == .paused, let item = self.player.currentItem {
+                    self.recoveryAttempts -= 1
+                    self.watch(item)
+                    return
+                }
+                if stalled, !self.opening, self.player.timeControlStatus == .playing,
+                   abs(self.currentMs - (position ?? 0)) > 500, let item = self.player.currentItem {
+                    self.recoveryAttempts -= 1
+                    self.watch(item)
+                    return
+                }
+                guard ServerDirectory.shared.authorizes(oldAPI) else { self.onFinish(); return }
+                let relay = ServerDirectory.shared.server(id: route.serverID)?.connections
+                    .first { $0.uri == route.baseURL.absoluteString }?.relay == true
+                self.recoveryQuality = relay ? .limited(retryQuality, to: TVVideoQuality.relayQuality) : retryQuality
+                self.playbackAPI = route
+                let resumeAt = self.opening ? (position ?? 0) : self.currentMs
+                await self.load(self.index, resume: false, startAtMs: resumeAt, compatible: true, previousAPI: oldAPI)
+            }
             return
         }
-        if !transcoding && !triedCompatible {
-            triedCompatible = true
-            Task { await load(index, resume: false, startAtMs: position, compatible: true) }
-            return
-        }
-        let alert = UIAlertController(title: "Couldn't Play", message: error?.localizedDescription ?? "Playback stopped unexpectedly.", preferredStyle: .alert)
+        player.pause()
+        let alert = UIAlertController(title: "Couldn't Play", message: error?.localizedDescription ?? "The connection is too slow to continue.", preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Try Again", style: .default) { [weak self] _ in
             guard let self else { return }
-            Task { await self.load(self.index, resume: false, startAtMs: position, compatible: self.transcoding) }
+            self.recoveryAttempts = 0
+            self.playbackFailed(nil, stalled: true)
         })
         alert.addAction(UIAlertAction(title: "Close", style: .cancel) { [weak self] _ in self?.onFinish() })
         viewController?.present(alert, animated: true)

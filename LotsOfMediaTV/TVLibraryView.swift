@@ -1,10 +1,19 @@
 import SwiftUI
 
+struct TVLibraryShortcut: Hashable, Identifiable {
+    let key: String
+    var id: String { key }
+}
+
 /// Library: pick Movies, TV Shows, Music or Playlists, then browse everything in a grid —
 /// sorted and filtered (unwatched, genre, decade, 4K), as collections, or by first letter.
 struct TVLibraryView: View {
     @Environment(TVSession.self) private var session
     @State private var sectionKey: String?
+
+    init(initialSection: String? = nil) {
+        _sectionKey = State(initialValue: initialSection)
+    }
     @State private var view: ViewMode = .all
     @State private var sort = Self.sorts[0]
     @State private var unwatchedOnly = false
@@ -31,7 +40,11 @@ struct TVLibraryView: View {
     private var sections: [PlexDirectory] { session.browsableSections + session.photoSections }
     private var isPhotos: Bool { section?.type == "photo" }
     private var isPlaylists: Bool { sectionKey == Self.playlistsKey }
-    private var section: PlexDirectory? { isPlaylists ? nil : (sections.first { $0.key == sectionKey } ?? sections.first) }
+    private var section: PlexDirectory? {
+        if isPlaylists { return nil }
+        if let sectionKey { return sections.first { $0.key == sectionKey } }
+        return sections.first
+    }
     private let pageSize = 100
     private let columns = [GridItem(.adaptive(minimum: 250, maximum: 260), spacing: 48)]
 
@@ -57,6 +70,12 @@ struct TVLibraryView: View {
                 TVConnectionStatus()
             } else if sections.isEmpty {
                 Text("This server has no movie, TV or music libraries.").foregroundStyle(.secondary)
+            } else if let sectionKey, !isPlaylists, section == nil {
+                VStack(spacing: 18) {
+                    Text("This library is no longer available.").foregroundStyle(.secondary)
+                    Button("Browse Libraries") { if let first = sections.first { select(first.key) } }
+                        .buttonStyle(TVActionStyle())
+                }
             } else {
                 ScrollViewReader { proxy in
                     HStack(alignment: .top, spacing: 20) {
@@ -108,6 +127,7 @@ struct TVLibraryView: View {
             ForEach(sections, id: \.key) { s in
                 Button { select(s.key) } label: { Label(s.title, systemImage: icon(s)) }
                     .buttonStyle(TVActionStyle(selected: s.key == section?.key))
+                    .contextMenu { TVHomePinButton(pin: .library(s)) }
             }
             Button { select(Self.playlistsKey) } label: { Label("Playlists", systemImage: "music.note.list") }
                 .buttonStyle(TVActionStyle(selected: isPlaylists))

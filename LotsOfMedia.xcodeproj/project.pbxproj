@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		FD315A46FDDC50C94C39E977 /* TVWeather.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92B76F956CC4BA03088ACE4E /* TVWeather.swift */; };
 		0198C67CC7E34B26E52B94A1 /* DownloadManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9F12767562CFED001842C7A /* DownloadManager.swift */; };
 		02685D75FE6F999B3CBDEAF8 /* Lyrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73D2DB01EEDF8B4FF4970099 /* Lyrics.swift */; };
 		031FEF5F66A76784CDC8E882 /* LiveTVModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9FD78504A1F4F55016B00ED /* LiveTVModels.swift */; };
@@ -244,6 +245,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		92B76F956CC4BA03088ACE4E /* TVWeather.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVWeather.swift; sourceTree = "<group>"; };
 		01541726C08FCF977F03A0AB /* AppTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppTheme.swift; sourceTree = "<group>"; };
 		01EDA18190D8F1745D47272F /* UserViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserViews.swift; sourceTree = "<group>"; };
 		0227DB7467F9A38574965D64 /* ConnectionResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionResolver.swift; sourceTree = "<group>"; };
@@ -418,6 +420,7 @@
 				71CFC6928B4A639895A6B44E /* TVApp.swift */,
 				6C558F82DD6F59C51A839290 /* TVDetailView.swift */,
 				B33981C994716A582760199C /* TVHomeView.swift */,
+				92B76F956CC4BA03088ACE4E /* TVWeather.swift */,
 				1B313F0C760034237464B90E /* TVLibraryView.swift */,
 				61009A14DDCC67565559002B /* TVLiveTV.swift */,
 				098946F258F489D9B8122803 /* TVMusic.swift */,
@@ -1013,6 +1016,7 @@
 				8F25BFEF7F74053D08F6B383 /* TVApp.swift in Sources */,
 				FE84E6E61704890F188955F5 /* TVDetailView.swift in Sources */,
 				6DD53B64BC270AD544F176B5 /* TVHomeView.swift in Sources */,
+				FD315A46FDDC50C94C39E977 /* TVWeather.swift in Sources */,
 				86DD70FF6EB51B57EAC086A8 /* TVLibraryView.swift in Sources */,
 				C15E1D0786B4C2EA9A441CA3 /* TVLiveTV.swift in Sources */,
 				99708C25F14E420E5C20C74B /* TVMusic.swift in Sources */,

@@ -23,11 +23,13 @@ enum StandaloneServer {
     /// home-network address saved last time).
     private(set) static var liveAPI: PlexServerAPI?
     private static var checkedAt: Date?
+    private static var checkedPath: Int?
 
     /// Best API right now: the checked connection, else the last known address
     /// (requests are then answered from the library cache).
     static var api: PlexServerAPI? {
-        if let liveAPI, let server, matches(liveAPI, server) { return liveAPI }
+        if let liveAPI, let server, matches(liveAPI, server),
+           checkedPath == NetworkMonitor.shared.pathGeneration { return liveAPI }
         return serverID.flatMap { ServerDirectory.shared.api(for: $0) }
     }
 
@@ -41,21 +43,25 @@ enum StandaloneServer {
     @discardableResult
     static func connect(force: Bool = false) async -> PlexServerAPI? {
         guard let server else { return nil }
-        if !force, let liveAPI, matches(liveAPI, server), let checkedAt, Date().timeIntervalSince(checkedAt) < 300 {
-            return liveAPI
-        }
-        guard NetworkMonitor.shared.isConnected else {
+        let network = NetworkMonitor.shared
+        let path = network.pathGeneration
+        guard network.isConnected else {
+            liveAPI = nil
             LibraryCache.isOffline = true
             return nil
         }
+        if !force, let liveAPI, matches(liveAPI, server), checkedPath == path,
+           let checkedAt, Date().timeIntervalSince(checkedAt) < 300 { return liveAPI }
         let resolved = try? await ConnectionResolver.resolve(server)
         // The profile, account or server may have changed while resolving: drop a stale result.
+        guard !Task.isCancelled, path == network.pathGeneration else { return nil }
         guard let current = self.server, current.id == server.id, current.accessToken == server.accessToken else {
             return api
         }
         if let uri = resolved, let url = URL(string: uri) {
             liveAPI = PlexServerAPI(baseURL: url, token: server.accessToken, serverID: server.id)
             checkedAt = Date()
+            checkedPath = path
             LibraryCache.isOffline = false
             return liveAPI
         }

@@ -7,7 +7,55 @@ enum ConnectionResolver {
     /// How long a better (local or https) address may still answer after a worse one has.
     static let graceAfterFirstAnswer: Duration = .milliseconds(400)
 
-    static func resolve(_ server: PlexServer) async throws -> String {
+    private struct Check {
+        let id = UUID()
+        let generation: Int
+        let token: String?
+        let connections: [PlexConnection]
+        let task: Task<String, Error>
+    }
+    @MainActor private static var checks: [String: Check] = [:]
+
+    /// Foreground UI, CarPlay and a stalled song can all need a route at once.
+    @MainActor static func resolve(_ server: PlexServer) async throws -> String {
+        let network = NetworkMonitor.shared
+        guard network.isConnected else { throw URLError(.notConnectedToInternet) }
+        let generation = network.pathGeneration
+        let check: Check
+        if let existing = checks[server.id], existing.generation == generation,
+           existing.token == server.accessToken, existing.connections == server.connections {
+            check = existing
+        } else {
+            checks[server.id]?.task.cancel()
+            check = Check(generation: generation, token: server.accessToken, connections: server.connections,
+                          task: Task { try await findEndpoint(for: server) })
+            checks[server.id] = check
+        }
+        defer { if checks[server.id]?.id == check.id { checks[server.id] = nil } }
+        let uri = try await check.task.value
+        try Task.checkCancellation()
+        guard generation == network.pathGeneration, network.isConnected else { throw CancellationError() }
+        if let current = ServerDirectory.shared.server(id: server.id), current.accessToken == server.accessToken,
+           current.connections == server.connections {
+            ServerDirectory.shared.setEndpoint(uri, for: server.id)
+        }
+        return uri
+    }
+
+    /// Re-resolve only the original server and profile. A failed probe must not switch accounts.
+    @MainActor static func playbackRoute(replacing api: PlexServerAPI) async throws -> PlexServerAPI {
+        let directory = ServerDirectory.shared
+        guard directory.authorizes(api), let server = directory.server(id: api.serverID) else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        let uri = try await resolve(server)
+        guard directory.authorizes(api), let url = URL(string: uri) else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        return PlexServerAPI(baseURL: url, token: api.token, serverID: api.serverID)
+    }
+
+    private static func findEndpoint(for server: PlexServer) async throws -> String {
         var candidates = server.connections
         if let last = ServerDirectory.shared.endpointURI(for: server.id), !candidates.contains(where: { $0.uri == last }) {
             candidates.append(PlexConnection(uri: last, local: false, relay: false))
@@ -47,9 +95,6 @@ enum ConnectionResolver {
         }
         guard let best else { throw PlexError.noReachableConnection }
         try Task.checkCancellation()
-        if let current = ServerDirectory.shared.server(id: server.id), current.accessToken == server.accessToken {
-            ServerDirectory.shared.setEndpoint(best.uri, for: server.id)
-        }
         return best.uri
     }
 

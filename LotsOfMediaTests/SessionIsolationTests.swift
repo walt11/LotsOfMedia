@@ -95,6 +95,24 @@ final class LyricsTests: XCTestCase {
         let track = try XCTUnwrap(PlexServerAPI.decodeContainer(data).metadata.first)
         XCTAssertEqual(AudioPlayer.gain(of: track) ?? 0, -7.5, accuracy: 0.001)
     }
+
+    @MainActor func testSoundCheckDefaultsOnButHonorsAnExplicitOptOut() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = MediaPreferences(defaults: defaults)
+        XCTAssertTrue(prefs.musicSoundCheck)
+        prefs.musicSoundCheck = false
+        XCTAssertFalse(MediaPreferences(defaults: defaults).musicSoundCheck)
+    }
+
+    func testSoundCheckLeavesHeadroomForQuietSongs() {
+        let neutral = AudioPlayer.soundCheckVolume(gain: nil)
+        XCTAssertEqual(neutral, AudioPlayer.soundCheckVolume(gain: .nan))
+        XCTAssertLessThan(AudioPlayer.soundCheckVolume(gain: -8), neutral)
+        XCTAssertGreaterThan(AudioPlayer.soundCheckVolume(gain: 3), neutral)
+        XCTAssertEqual(AudioPlayer.soundCheckVolume(gain: 20), 1)
+    }
 }
 
 /// The Downloads readiness summary.

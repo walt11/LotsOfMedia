@@ -189,6 +189,26 @@ final class FeatureBatchTests: XCTestCase {
         }
     }
 
+    func testSavedLibrarySearchFindsNewQueriesAndIsolatesProfiles() async throws {
+        let data = Data(#"""
+        {"MediaContainer":{"Metadata":[
+          {"ratingKey":"1","type":"track","title":"Morning","grandparentTitle":"Café Band"},
+          {"ratingKey":"2","type":"track","title":"Café Band"},
+          {"ratingKey":"3","type":"album","title":"Café Band Live"}
+        ]}}
+        """#.utf8)
+        let items = try PlexServerAPI.decodeContainer(data).metadata
+        let server = UUID().uuidString
+        LibraryCache.index(items, serverID: server, token: "profile-a", generation: LibraryCache.generation)
+        let hits = await LibraryCache.search("cafe band", serverID: server, token: "profile-a")
+        XCTAssertEqual(hits.first { $0.type == "track" }?.metadata.map(\.ratingKey), ["2", "1"])
+        XCTAssertEqual(hits.first { $0.type == "album" }?.metadata.first?.ratingKey, "3")
+        let otherProfile = await LibraryCache.search("cafe band", serverID: server, token: "profile-b")
+        let otherServer = await LibraryCache.search("cafe band", serverID: "other", token: "profile-a")
+        XCTAssertTrue(otherProfile.isEmpty)
+        XCTAssertTrue(otherServer.isEmpty)
+    }
+
     func testLibraryCacheRoundTripAndTrim() throws {
         let key = LibraryCache.key(serverID: "test", token: UUID().uuidString, path: "/library/sections", query: [])
         LibraryCache.write(Data("hello".utf8), key: key)

@@ -15,6 +15,28 @@ struct TopShelfSnapshot: Codable {
         var progress: Double?
     }
 
+    enum PinKind: String, Codable, CaseIterable {
+        case library, playlist, channel
+
+        var symbol: String {
+            switch self {
+            case .library: "film.stack"
+            case .playlist: "music.note.list"
+            case .channel: "antenna.radiowaves.left.and.right"
+            }
+        }
+    }
+
+    struct Pin: Codable, Equatable {
+        var kind: PinKind
+        var key: String
+        var title: String
+        var subtitle: String?
+        var imageURL: URL?
+    }
+
+    var pins: [Pin]? = nil
+    var pinScope: String? = nil
     var items: [Item]
     /// The server these items are from; links carry it so they never open another server's item
     /// with the same key. (Absent in snapshots saved by older versions.)
@@ -84,3 +106,30 @@ struct TopShelfSnapshot: Codable {
         return (action, key, items?.first { $0.name == "server" }?.value, items?.first { $0.name == "user" }?.value)
     }
 }
+
+#if os(tvOS)
+extension TopShelfSnapshot {
+    static func pinLink(_ pin: Pin, server: String?, user: String?) -> URL {
+        var components = URLComponents()
+        components.scheme = urlScheme
+        components.host = "pin"
+        components.queryItems = [
+            URLQueryItem(name: "kind", value: pin.kind.rawValue),
+            URLQueryItem(name: "key", value: pin.key),
+            server.map { URLQueryItem(name: "server", value: $0) },
+            user.map { URLQueryItem(name: "user", value: $0) }
+        ].compactMap { $0 }
+        return components.url!
+    }
+
+    static func tvLink(_ url: URL) -> (action: String, key: String, server: String?, user: String?, kind: PinKind?)? {
+        if let link = parse(url) { return (link.action, link.key, link.server, link.user, nil) }
+        guard url.scheme == urlScheme, url.host == "pin",
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
+        func value(_ name: String) -> String? { items.first { $0.name == name }?.value }
+        guard let key = value("key"), !key.isEmpty, let rawKind = value("kind"), let kind = PinKind(rawValue: rawKind),
+              let server = value("server"), !server.isEmpty else { return nil }
+        return ("pin", key, server, value("user"), kind)
+    }
+}
+#endif

@@ -166,6 +166,15 @@ struct PlexHub: Decodable, Identifiable {
 
     enum CodingKeys: String, CodingKey { case hubIdentifier, title, type, key, size, more, style, Metadata, Directory }
 
+    init(cachedTitle: String, type: String, items: [PlexMetadata]) {
+        self.hubIdentifier = "local.search.\(type)"
+        self.title = cachedTitle
+        self.type = type
+        self.size = items.count
+        self.metadata = items
+        self.directories = []
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         hubIdentifier = c.lossyString(.hubIdentifier)

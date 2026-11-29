@@ -41,6 +41,9 @@ struct TVRootView: View {
     /// A Top Shelf item's page, shown over the app so Back always returns to where you were
     /// (pushed onto Home's stack before it had appeared, Back left the app instead of popping it).
     @State private var openedItem: PlexMetadata?
+    @State private var openedLibrary: TVLibraryShortcut?
+    @State private var unavailablePin = false
+    @State private var showingWeatherForecast = false
     @State private var askWhoIsWatching = false
     /// Once per launch.
     @State private var askedWhoIsWatching = false
@@ -58,7 +61,9 @@ struct TVRootView: View {
             TVSignInView()
         } else {
             TabView(selection: $tab) {
-                NavigationStack(path: $homePath) { TVHomeView().tvDestinations() }
+                NavigationStack(path: $homePath) {
+                    TVHomeView(openChannel: { key in Task { await openPinnedChannel(key) } }).tvDestinations()
+                }
                     .tabItem { Label("Home", systemImage: "house") }.tag(Tab.home)
                 if live.isAvailable {
                     NavigationStack { TVLiveTVView().tvDestinations() }
@@ -75,6 +80,18 @@ struct TVRootView: View {
                 NavigationStack { TVSettingsView() }
                     .tabItem { Label("Settings", systemImage: "gearshape") }.tag(Tab.settings)
             }
+            .background {
+                if !hidesDashboardForProfileSelection, let place = session.weather.place {
+                    TimelineView(.periodic(from: .now, by: 300)) { context in
+                        TVWeatherTabAccessory(place: place, conditions: session.weather.snapshot?.current(at: context.date)) {
+                            showingWeatherForecast = true
+                        }
+                    }
+                    .frame(width: 0, height: 0)
+                    // The native tab bar can rebuild its accessory slot when the selected tab changes.
+                    .id(tab)
+                }
+            }
             .id("\(session.selectedServerID ?? "")-\(session.user?.uuid ?? "")")
             .opacity(hidesDashboardForProfileSelection ? 0 : 1)
             .disabled(hidesDashboardForProfileSelection)
@@ -85,6 +102,14 @@ struct TVRootView: View {
                 }
             }
             .background(TVTheme.background.ignoresSafeArea())
+            .task(id: scenePhase == .active ? session.weather.place : nil) {
+                guard scenePhase == .active, session.weather.place != nil else { return }
+                while !Task.isCancelled {
+                    await session.weather.refresh()
+                    do { try await Task.sleep(for: .seconds(15 * 60)) } catch { return }
+                }
+            }
+            .fullScreenCover(isPresented: $showingWeatherForecast) { TVWeatherForecastView() }
             .task(id: session.status == .connected) {
                 guard session.status == .connected, let api = session.api else { return }
                 #if DEBUG
@@ -98,11 +123,7 @@ struct TVRootView: View {
                 music.restore(session: session)
                 await live.refresh(api: api)
             }
-            .onOpenURL { url in
-                // A Top Shelf item answers "Who's Watching?" itself: the app opens as its profile.
-                if TopShelfSnapshot.parse(url) != nil { askedWhoIsWatching = true }
-                Task { await open(url) }
-            }
+            .onOpenURL { url in Task { await open(url) } }
             .onChange(of: askWhoIsWatching) { _, asking in
                 guard !asking else { return }
                 suggestedProfile = nil
@@ -116,6 +137,7 @@ struct TVRootView: View {
                 homePath = NavigationPath()
                 playRequest = nil
                 openedItem = nil
+                openedLibrary = nil
             }
             .onChange(of: scenePhase) { _, phase in if phase == .active { session.refreshContentIfStale() } }
             // Live TV keeps playing in its corner window only while you're on the Live TV tab.
@@ -130,6 +152,15 @@ struct TVRootView: View {
             .fullScreenCover(item: $openedItem) { item in
                 NavigationStack { TVDetailView(item: item).tvDestinations() }
                     .background(TVTheme.background.ignoresSafeArea())
+            }
+            .fullScreenCover(item: $openedLibrary) { library in
+                NavigationStack { TVLibraryView(initialSection: library.key).tvDestinations() }
+                    .background(TVTheme.background.ignoresSafeArea())
+            }
+            .alert("Pin Unavailable", isPresented: $unavailablePin) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("This item couldn't be opened. Try again or remove the pin from Home.")
             }
             // Plex Home: who's watching, once when the app opens.
             .fullScreenCover(isPresented: $askWhoIsWatching) { TVProfilePicker(suggested: suggestedProfile) }
@@ -148,7 +179,12 @@ struct TVRootView: View {
     /// Once someone else has been picked instead (`profileChosen`), the link opens the item's page
     /// as them (if they can see it) rather than resuming another person's progress.
     private func open(_ url: URL, profileChosen: Bool = false) async {
-        guard let link = TopShelfSnapshot.parse(url) else { return }
+        guard let link = TopShelfSnapshot.tvLink(url) else { return }
+        // A Plex pin always identifies its profile. Jellyfin accounts are scoped by their server connection.
+        if link.kind != nil, link.user == nil {
+            guard session.servers.contains(where: { $0.id == link.server && $0.isJellyfin }) else { return }
+        }
+        askedWhoIsWatching = true
         if let wanted = link.server, wanted != session.selectedServer?.id {
             guard let server = session.servers.first(where: { $0.id == wanted }) else { return }
             await session.select(server)
@@ -175,8 +211,14 @@ struct TVRootView: View {
         }
         for _ in 0..<20 where session.status != .connected { try? await Task.sleep(for: .milliseconds(500)) }
         let otherProfile = link.user != nil && link.user != session.user?.uuid
-        guard let api = session.api, link.server == nil || api.serverID == link.server,
-              let item = try? await api.metadata(link.key) else { return }
+        guard let api = session.api, link.server == nil || api.serverID == link.server else { return }
+        if let kind = link.kind {
+            guard !otherProfile, session.showsPinsInTopShelf,
+                  session.pinnedHomeItems.contains(where: { $0.kind == kind && $0.key == link.key }) else { return }
+            await openPin(kind, key: link.key)
+            return
+        }
+        guard let item = try? await api.metadata(link.key) else { return }
         tab = .home
         openedItem = nil
         if link.action == "play" && !otherProfile {
@@ -184,6 +226,35 @@ struct TVRootView: View {
         } else {
             openedItem = item
         }
+    }
+
+    private func openPin(_ kind: TopShelfSnapshot.PinKind, key: String) async {
+        switch kind {
+        case .library:
+            tab = .home
+            openedLibrary = TVLibraryShortcut(key: key)
+        case .playlist:
+            let scope = session.homePinScope
+            let item = await session.pinnedPlaylist(key)
+            guard scope == session.homePinScope else { return }
+            if let item {
+                tab = .home
+                openedItem = item
+            } else {
+                unavailablePin = true
+            }
+        case .channel:
+            await openPinnedChannel(key)
+        }
+    }
+
+    private func openPinnedChannel(_ key: String) async {
+        guard let api = session.api, let scope = session.homePinScope else { return }
+        if live.channels.first(where: { $0.id == key }) == nil { await live.refresh(api: api) }
+        guard !Task.isCancelled, scope == session.homePinScope, api.token == session.api?.token else { return }
+        guard live.isAvailable, let channel = live.channels.first(where: { $0.id == key }) else { unavailablePin = true; return }
+        tab = .live
+        TVLiveNow.shared.watch(channel, session: session)
     }
 
     /// Keep the presenting view neutral until profiles arrive and while the picker opens.
@@ -245,6 +316,7 @@ extension View {
     /// Every browsing tab opens items the same way.
     func tvDestinations() -> some View {
         navigationDestination(for: PlexMetadata.self) { TVDetailView(item: $0) }
+            .navigationDestination(for: TVLibraryShortcut.self) { TVLibraryView(initialSection: $0.key) }
             .navigationDestination(for: TVPerson.self) { TVPersonView(person: $0) }
             .navigationDestination(for: TVPhotoAlbum.self) { TVPhotoAlbumView(album: $0) }
     }

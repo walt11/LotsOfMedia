@@ -294,3 +294,96 @@ final class TVKeepAwakeTests: XCTestCase {
         TVKeepAwake.hold(false, by: owner)
     }
 }
+
+
+final class TVHomePinStoreTests: XCTestCase {
+    @MainActor func testPinsAndTopShelfOptInStayWithTheProfileAndServer() {
+        let name = "TVHomePinStoreTests.\(UUID())"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let profile = TVHomePinStore.scope(server: "server-A", user: "profile-A")
+        let otherUser = TVHomePinStore.scope(server: "server-A", user: "profile-B")
+        let otherServer = TVHomePinStore.scope(server: "server-B", user: "profile-A")
+        let store = TVHomePinStore(defaults: defaults)
+        let library = TVHomePin(kind: .library, key: "1", title: "Movies")
+        let playlist = TVHomePin(kind: .playlist, key: "1", title: "Weekend Mix")
+        store.toggle(library, for: profile)
+        store.toggle(playlist, for: profile)
+        XCTAssertFalse(store.settings(for: profile).showsInTopShelf)
+        store.setTopShelf(true, for: profile)
+
+        let restored = TVHomePinStore(defaults: defaults)
+        XCTAssertEqual(restored.settings(for: profile).pins, [library, playlist])
+        XCTAssertTrue(restored.settings(for: profile).showsInTopShelf)
+        for scope in [otherUser, otherServer] {
+            XCTAssertTrue(restored.settings(for: scope).pins.isEmpty)
+            XCTAssertFalse(restored.settings(for: scope).showsInTopShelf)
+        }
+        restored.toggle(library, for: profile)
+        XCTAssertEqual(TVHomePinStore(defaults: defaults).settings(for: profile).pins, [playlist])
+    }
+
+    func testPinnedTopShelfLinksKeepTheTargetServerAndProfile() throws {
+        for kind in TopShelfSnapshot.PinKind.allCases {
+            let pin = TopShelfSnapshot.Pin(kind: kind, key: "key/12?value=3&name=é", title: "Pin")
+            let url = TopShelfSnapshot.pinLink(pin, server: "server", user: "profile")
+            let link = try XCTUnwrap(TopShelfSnapshot.tvLink(url))
+            XCTAssertEqual(link.kind, kind)
+            XCTAssertEqual(link.key, pin.key)
+            XCTAssertEqual(link.server, "server")
+            XCTAssertEqual(link.user, "profile")
+            XCTAssertNil(TopShelfSnapshot.parse(url))
+        }
+        XCTAssertNil(TopShelfSnapshot.tvLink(URL(string: "lotsofmedia://pin?kind=channel&key=2")!))
+        XCTAssertNil(TopShelfSnapshot.tvLink(URL(string: "lotsofmedia://pin?kind=unknown&key=2&server=1")!))
+    }
+
+    func testSnapshotWithoutPinsStillDecodes() throws {
+        let data = Data(#"{"items":[],"serverID":"server","posterArt":true}"#.utf8)
+        let snapshot = try JSONDecoder().decode(TopShelfSnapshot.self, from: data)
+        XCTAssertTrue(snapshot.items.isEmpty)
+        XCTAssertNil(snapshot.pins)
+    }
+}
+
+
+final class TVWeatherTests: XCTestCase {
+    func testStationObservationConvertsCelsiusAndExpires() throws {
+        let data = Data(#"{"temperature":{"unitCode":"wmoUnit:degC","value":20},"textDescription":"Clear","timestamp":"2026-11-29T23:15:00+00:00"}"#.utf8)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let reading = try decoder.decode(NWSWeatherClient.Observation.self, from: data)
+        let current = try XCTUnwrap(reading.conditions(at: reading.timestamp.addingTimeInterval(600), daylight: false))
+        XCTAssertEqual(current.degrees, "68°F")
+        XCTAssertFalse(current.isDaytime)
+        XCTAssertFalse(current.isForecast)
+        XCTAssertNil(reading.conditions(at: reading.timestamp.addingTimeInterval(7200), daylight: false))
+        XCTAssertNil(reading.conditions(at: reading.timestamp.addingTimeInterval(-301), daylight: true))
+    }
+
+    func testMissingAndUnknownStationTemperaturesAreNotZero() throws {
+        let decoder = JSONDecoder()
+        for raw in [
+            #"{"unitCode":"wmoUnit:degC","value":null}"#,
+            #"{"unitCode":"wmoUnit:K","value":285}"#
+        ] {
+            let value = try decoder.decode(NWSWeatherClient.Observation.Temperature.self, from: Data(raw.utf8))
+            XCTAssertNil(value.fahrenheit)
+        }
+    }
+
+    @MainActor func testWeatherStartsOffAndRemovingCityClearsSavedPreference() throws {
+        let name = "TVWeatherTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let weather = TVWeatherStore(defaults: defaults)
+        XCTAssertNil(weather.place)
+        let place = TVWeatherPlace(name: "Topeka, KS", latitude: 39.049, longitude: -95.679)
+        XCTAssertEqual(place.latitude, 39.05, accuracy: 0.0001)
+        XCTAssertEqual(place.longitude, -95.68, accuracy: 0.0001)
+        weather.select(place)
+        XCTAssertEqual(TVWeatherStore(defaults: defaults).place, place)
+        weather.select(nil)
+        XCTAssertNil(TVWeatherStore(defaults: defaults).place)
+    }
+}

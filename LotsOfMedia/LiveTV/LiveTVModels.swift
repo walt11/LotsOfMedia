@@ -487,17 +487,58 @@ extension PlexServerAPI {
     /// Waits until the converted stream has its first segment, so the player
     /// doesn't give up on an empty playlist while the server warms up.
     func waitForLiveSegments(streamURL: URL, timeout: TimeInterval = 30) async throws {
-        let (master, _) = try await Self.session.data(from: streamURL)
-        guard let line = String(data: master, encoding: .utf8)?.split(separator: "\n").first(where: { !$0.hasPrefix("#") && !$0.isEmpty }),
-              let variant = URL(string: String(line), relativeTo: streamURL) else { return }
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            try Task.checkCancellation()
-            if let (data, resp) = try? await Self.session.data(from: variant), (resp as? HTTPURLResponse)?.statusCode == 200,
-               String(data: data, encoding: .utf8)?.contains("#EXTINF") == true { return }
-            try await Task.sleep(for: .milliseconds(700))
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                var playlistURL = streamURL
+                while true {
+                    try Task.checkCancellation()
+                    let request = URLRequest(url: playlistURL, cachePolicy: .reloadIgnoringLocalCacheData)
+                    let (data, response) = try await Self.session.data(for: request)
+                    guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                    if http.statusCode == 200, let playlist = String(data: data, encoding: .utf8) {
+                        switch Self.livePlaylistState(playlist) {
+                        case .ready: return
+                        case .variant(let path):
+                            guard let variant = URL(string: path, relativeTo: response.url ?? playlistURL)?.absoluteURL,
+                                  variant != playlistURL else { throw URLError(.cannotParseResponse) }
+                            playlistURL = variant
+                            continue
+                        case .waiting: break
+                        case .invalid: throw URLError(.cannotParseResponse)
+                        }
+                    } else if ![200, 404, 503].contains(http.statusCode) {
+                        throw URLError(.badServerResponse)
+                    }
+                    try await Task.sleep(for: .milliseconds(700))
+                }
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(timeout))
+                throw PlexError.unsupported("Your server didn't start the channel in time. Try again or choose a lower streaming quality.")
+            }
+            defer { group.cancelAll() }
+            _ = try await group.next()
         }
-        throw PlexError.unsupported("Your server didn't start the channel in time. It may be busy converting other videos.")
+    }
+
+    enum LivePlaylistState: Equatable {
+        case ready, variant(String), waiting, invalid
+    }
+
+    static func livePlaylistState(_ playlist: String) -> LivePlaylistState {
+        let lines = playlist.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard lines.first == "#EXTM3U" else { return .invalid }
+        var pending: LivePlaylistState?
+        for line in lines.dropFirst() {
+            if line.hasPrefix("#EXT-X-STREAM-INF:") {
+                pending = .variant("")
+            } else if line.hasPrefix("#EXTINF:") {
+                pending = .ready
+            } else if !line.isEmpty, !line.hasPrefix("#"), let pending {
+                return pending == .ready ? .ready : .variant(line)
+            }
+        }
+        return .waiting
     }
 
     /// HLS stream of a live session, converted for iPhone.
@@ -508,7 +549,7 @@ extension PlexServerAPI {
             URLQueryItem(name: "partIndex", value: "0"),
             URLQueryItem(name: "protocol", value: "hls"),
             URLQueryItem(name: "directPlay", value: "0"),
-            URLQueryItem(name: "directStream", value: "1"),
+            URLQueryItem(name: "directStream", value: quality == .original ? "1" : "0"),
             URLQueryItem(name: "directStreamAudio", value: "1"),
             URLQueryItem(name: "subtitles", value: "none"),
             URLQueryItem(name: "location", value: isLocal ? "lan" : "wan"),
@@ -525,6 +566,15 @@ extension PlexServerAPI {
             URLQueryItem(name: "videoResolution", value: quality.resolution),
             URLQueryItem(name: "videoQuality", value: "100"),
         ]
+        if let audio = quality.lowVideoAudioBitrate {
+            q.removeAll { $0.name == "directStreamAudio" }
+            q += [
+                URLQueryItem(name: "directStreamAudio", value: "0"),
+                URLQueryItem(name: "maxAudioBitrate", value: "\(audio)"),
+                URLQueryItem(name: "audioBitrate", value: "\(audio)"),
+                URLQueryItem(name: "maxAudioChannels", value: "2"),
+            ]
+        }
         q += PlexClient.queryItems(token: token)
         return url("/video/:/transcode/universal/start.m3u8", query: q)
     }

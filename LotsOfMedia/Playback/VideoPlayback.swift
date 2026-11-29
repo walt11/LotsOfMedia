@@ -63,14 +63,17 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
     private var metadata: PlexMetadata
     private var sessionID = UUID().uuidString
     private var quality: StreamingQuality = .original
+    private var initialQuality: StreamingQuality = .original
+    private let stallWatch = PlaybackStallWatch()
+    private var recoveryTask: Task<Void, Never>?
+    private var recoveryAttempts = 0
+    private var opening = false
     private var isLocalConnection = true
     private var itemCancellables = Set<AnyCancellable>()
     private var api: PlexServerAPI?
     private var isTranscoding = false
     private var burnSubtitleID: Int?
-    private var triedTranscodeFallback = false
     /// A conversion the server ended (left paused, or the app was away) was restarted once.
-    private var restartedConversion = false
     /// The current stream opened at least once (a failure later is the server ending it, not a format problem).
     private var streamOpened = false
     /// Where the current stream starts; until it gets there, the position reads zero.
@@ -126,7 +129,7 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
     func start(quality: StreamingQuality, isLocalConnection: Bool) {
         PlaybackFocus.claim(player)
         AudioPlayer.shared.pause()
-        self.quality = quality
+        initialQuality = quality
         self.isLocalConnection = isLocalConnection
         begin(request)
 
@@ -191,12 +194,15 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
     }
 
     private func begin(_ r: VideoPlayRequest) {
+        stallWatch.cancel()
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        recoveryAttempts = 0
+        quality = initialQuality
         request = r
         metadata = r.item
         isTranscoding = false
         burnSubtitleID = nil
-        triedTranscodeFallback = false
-        restartedConversion = false
         avoidHEVC = false
         lastState = ""
         errorMessage = nil
@@ -210,38 +216,39 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
         itemCancellables.removeAll()
 
         chapters = r.item.chapters
-        if let local = request.localURL {
+        if let local = r.localURL {
             modeDescription = "Downloaded"
-            load(url: local, start: request.startMs)
+            load(url: local, start: r.startMs)
+            refreshMetadata(for: r)
         } else if let api {
-            // Switch to the remembered audio/subtitle languages first, so the stream uses them.
             let prefs = MediaPreferences.shared
             if let change = LanguagePreference.change(for: r.item.primaryPart, audio: prefs.preferredAudioLanguage(scope: preferenceScope),
-                                                      subtitle: prefs.preferredSubtitleLanguage(scope: preferenceScope)),
-               let partID = r.item.primaryPart?.id {
+                                                      subtitle: prefs.preferredSubtitleLanguage(scope: preferenceScope)) {
                 modeDescription = "Applying language preferences"
                 Task {
-                    try? await api.selectStreams(partID: partID, audioStreamID: change.audioStreamID, subtitleStreamID: change.subtitleStreamID)
-                    let fresh = (try? await LibraryCache.$requireFresh.withValue(true) { try await api.metadata(r.item.ratingKey) }) ?? nil
+                    let item = await api.playbackSelection(r.item, applying: change)
                     guard !stopped, request.id == r.id else { return }
-                    if let fresh { metadata = fresh.usingPlaybackVersion(of: r.item) }
-                    startStreaming(fresh?.usingPlaybackVersion(of: r.item) ?? r.item, api: api)
+                    metadata = item
+                    startStreaming(item, api: api)
+                    refreshMetadata(for: r)
                 }
             } else {
                 startStreaming(r.item, api: api)
+                refreshMetadata(for: r)
             }
         } else {
             errorMessage = "Server unavailable."
         }
+    }
 
-        // Fresh metadata brings intro/credit markers and the full subtitle list.
-        Task { [ratingKey = r.item.ratingKey] in
-            if let api, request.localURL == nil || NetworkMonitor.shared.isConnected,
-               let fresh = try? await api.metadata(ratingKey), request.item.ratingKey == ratingKey {
-                metadata = fresh.usingPlaybackVersion(of: request.item)
+    private func refreshMetadata(for r: VideoPlayRequest) {
+        Task {
+            if let api, r.localURL == nil || NetworkMonitor.shared.isConnected,
+               let fresh = try? await api.metadata(r.item.ratingKey), !stopped, request.id == r.id {
+                metadata = fresh.usingPlaybackVersion(of: r.item)
                 chapters = fresh.chapters
             }
-            guard request.item.ratingKey == ratingKey else { return }
+            guard !stopped, request.id == r.id else { return }
             rebuildSubtitleOptions()
             await applyInitialSubtitle()
         }
@@ -317,6 +324,7 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
     private func load(url: URL, start: Int) {
         itemCancellables.removeAll()
         streamOpened = false
+        opening = true
         loadStartMs = start
         guard url.isFileURL || MediaPreferences.shared.streamAllowed(.watch) else { errorMessage = "Watch streaming over cellular is disabled in Playback Preferences."; return }
         let asset = AVURLAsset(url: url, options: [AVURLAssetAllowsCellularAccessKey: MediaPreferences.shared.allowsCellular(.watch)])
@@ -325,6 +333,7 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
         item.preferredForwardBufferDuration = 30
         player.replaceCurrentItem(with: item)
         player.allowsExternalPlayback = true
+        if !url.isFileURL { watchResumedItem(item) }
 
         item.publisher(for: \.status)
             .receive(on: RunLoop.main)
@@ -340,7 +349,8 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
                                                    toleranceBefore: .zero, toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600))
                         }
                         guard !self.stopped, self.player.currentItem === item else { return }
-                        if PlaybackFocus.owns(self.player) { self.player.playImmediately(atRate: self.speed) }
+                        self.opening = false
+                        if PlaybackFocus.owns(self.player) { self.player.play() }
                         await self.loadNativeLegible(item)
                     case .failed:
                         self.handleFailure(item.error)
@@ -351,29 +361,71 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
             .store(in: &itemCancellables)
     }
 
-    private func handleFailure(_ error: Error?) {
-        // A conversion that stopped (the server ends one left paused or while the app was away):
-        // start a new one at the same point, quietly, once.
-        if isTranscoding, !restartedConversion, let api {
-            restartedConversion = true
-            if !streamOpened { avoidHEVC = true }
-            let resume = Int((player.currentTime().seconds.isFinite ? player.currentTime().seconds : 0) * 1000)
-            // Failed before it opened: the position is still zero, so go back to where it was starting.
-            startTranscode(api: api, start: resume > 0 ? resume : loadStartMs, burn: burnSubtitleID)
-            return
-        }
-        // Direct play failed (unexpected codec/profile): retry via the transcoder.
-        if !isTranscoding, request.localURL == nil, !triedTranscodeFallback, let api {
-            triedTranscodeFallback = true
-            let resume = Int((player.currentTime().seconds.isFinite ? player.currentTime().seconds : 0) * 1000)
-            startTranscode(api: api, start: max(resume, request.startMs), burn: nil)
-            return
-        }
+    private func handleFailure(_ error: Error?, stalled: Bool = false) {
+        guard recoveryTask == nil, !stopped else { return }
+        stallWatch.cancel()
         if request.localURL != nil {
             errorMessage = "This download is in a format iPhone can't play. Replace it with a converted copy from your server?"
-        } else {
-            errorMessage = error?.localizedDescription ?? "Playback failed."
+            return
         }
+        guard let failedAPI = api, recoveryAttempts < 4 else {
+            player.pause()
+            errorMessage = error?.localizedDescription ?? "The connection is too slow to continue. Try again at a lower streaming quality."
+            return
+        }
+        let requestID = request.id
+        let failedItem = player.currentItem
+        let position = opening ? loadStartMs : positionMs
+        let burn = isTranscoding ? burnSubtitleID : metadata.primaryPart?.selectedSubtitle.flatMap { $0.isSidecarText ? nil : $0.id }
+        if isTranscoding && !streamOpened { avoidHEVC = true }
+        let retryQuality = stalled || recoveryAttempts > 0 ? quality.lowerForStall : quality
+        recoveryAttempts += 1
+        modeDescription = "Reconnecting…"
+        recoveryTask = Task { [weak self] in
+            let nextAPI = (try? await ConnectionResolver.playbackRoute(replacing: failedAPI)) ?? failedAPI
+            guard let self, !Task.isCancelled, !self.stopped, self.request.id == requestID else { return }
+            self.recoveryTask = nil
+            guard self.player.currentItem === failedItem, PlaybackFocus.owns(self.player) else { return }
+            if stalled, !self.opening, self.player.timeControlStatus == .paused {
+                self.recoveryAttempts -= 1
+                self.watchResumedItem(failedItem)
+                return
+            }
+            // Let a healthy player continue if it recovered during the probe.
+            if stalled, !self.opening, self.player.timeControlStatus == .playing,
+               abs(self.positionMs - position) > 500 {
+                self.recoveryAttempts -= 1
+                self.watchResumedItem(failedItem)
+                return
+            }
+            guard ServerDirectory.shared.authorizes(failedAPI) else {
+                self.errorMessage = "The server account changed. Reopen this video to continue."
+                return
+            }
+            self.stopCurrentTranscode()
+            self.sessionID = UUID().uuidString
+            self.api = nextAPI
+            self.quality = retryQuality
+            let network = NetworkMonitor.shared
+            if network.isConstrained { self.quality = .limited(self.quality, to: .q05) }
+            else if network.usesCellular || network.isExpensive { self.quality = .limited(self.quality, to: .q1) }
+            if let connection = ServerDirectory.shared.server(id: nextAPI.serverID)?.connections
+                .first(where: { $0.uri == nextAPI.baseURL.absoluteString }) {
+                self.isLocalConnection = connection.local
+                if connection.relay { self.quality = .limited(self.quality, to: .q1) }
+            }
+            let resumeAt = self.opening ? position : self.positionMs
+            self.startTranscode(api: nextAPI, start: resumeAt, burn: burn)
+        }
+    }
+
+    private func watchResumedItem(_ item: AVPlayerItem?) {
+        stallWatch.start(position: { [weak self, weak item] in
+            guard let self, let item, self.player.currentItem === item, PlaybackFocus.owns(self.player),
+                  self.opening || self.player.timeControlStatus != .paused else { return nil }
+            let time = item.currentTime().seconds
+            return time.isFinite ? time : 0
+        }, stalled: { [weak self] in self?.handleFailure(nil, stalled: true) })
     }
 
     private func makeMetadata() -> [AVMetadataItem] {
@@ -669,6 +721,8 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
     /// Stops playback and waits (briefly) for the server to record the final
     /// position, so On Deck / progress bars are current when screens reload.
     func stop() async {
+        stallWatch.cancel()
+        recoveryTask?.cancel()
         guard !stopped else { return }
         if PlaybackSleepTimer.shared.isSet(for: player) { PlaybackSleepTimer.shared.cancel() }
         let final = report(force: true, state: "stopped")
@@ -811,7 +865,7 @@ enum VideoPresenter {
     @discardableResult
     static func present(_ request: VideoPlayRequest, upNext: [VideoPlayRequest] = [], app: AppState) -> (any VideoQueueing)? {
         guard let top = topViewController() else { return nil }
-        if BuiltInPlayer.handles(request, quality: app.streamingQuality) {
+        if BuiltInPlayer.handles(request, quality: app.effectiveVideoQuality) {
             return presentBuiltIn(request, upNext: upNext, app: app, from: top)
         }
         let playback = VideoPlaybackController(request: request, upNext: upNext)
@@ -835,7 +889,7 @@ enum VideoPresenter {
                 }
             }
         }
-        let quality = app.streamingQuality
+        let quality = app.effectiveVideoQuality
         let isLocal = app.isLocalConnection
         top.present(vc, animated: true) {
             playback.start(quality: quality, isLocalConnection: isLocal)

@@ -80,7 +80,10 @@ struct PlaybackPreferencesView: View {
                     Text("Original").tag(0)
                     ForEach([320, 192, 128], id: \.self) { Text("\($0) kbps").tag($0) }
                 }
-                Toggle("Stream over Cellular", isOn: Binding(get: { prefs.allowsCellular(.music) }, set: { prefs.setCellular($0, mode: .music) }))
+                Toggle("Stream over Cellular", isOn: Binding(get: { prefs.allowsCellular(.music) }, set: {
+                    prefs.setCellular($0, mode: .music)
+                    AudioPlayer.shared.enforceCellularPreference()
+                }))
                 Picker("Crossfade", selection: Binding(get: { prefs.musicCrossfadeSeconds }, set: { prefs.musicCrossfadeSeconds = $0 })) {
                     ForEach(Crossfade.choices, id: \.self) { Text($0 == 0 ? "Off" : "\($0) seconds").tag($0) }
                 }
@@ -89,7 +92,10 @@ struct PlaybackPreferencesView: View {
                         ForEach(SongFades.choices, id: \.self) { Text($0 == 0 ? "Off" : "\($0) seconds").tag($0) }
                     }
                 }
-                Toggle("Sound Check", isOn: Binding(get: { prefs.musicSoundCheck }, set: { prefs.musicSoundCheck = $0 }))
+                Toggle("Sound Check", isOn: Binding(get: { prefs.musicSoundCheck }, set: {
+                    prefs.musicSoundCheck = $0
+                    AudioPlayer.shared.refreshSoundCheck()
+                }))
             }
             Section("Watch & Live TV") {
                 Picker("Streaming Quality", selection: Binding(get: { prefs.videoQuality }, set: { prefs.videoQuality = $0 })) {

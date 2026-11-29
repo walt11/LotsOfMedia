@@ -1402,8 +1402,9 @@ struct SearchView: View {
     @State private var retry = 0
     /// Music genres for "Browse all".
     @State private var genres: [GenreEntry] = []
-    /// Only what's downloaded (also what offline search shows).
+    /// Limit results to downloaded items when the filter is selected.
     @State private var onDeviceOnly = false
+    @State private var showingCached = false
     @State private var showAllOffline = false
     @Environment(DownloadManager.self) private var downloads
     private var offlineMatches: [DownloadRecord] {
@@ -1431,7 +1432,7 @@ struct SearchView: View {
                         .toggleStyle(.button).buttonStyle(.bordered).controlSize(.small)
                         .padding(.trailing)
                 }
-                // Downloads that match, first (and alone when offline or filtered to this device).
+                // Show matching downloads before server-library matches.
                 // Computed once per update; every match is reachable.
                 let matches = offlineMatches
                 if !matches.isEmpty {
@@ -1466,18 +1467,29 @@ struct SearchView: View {
                         }
                     }.padding(.horizontal)
                 }
-                if onDeviceOnly || !app.isOnline {
+                if onDeviceOnly {
                     if trimmed.count >= 2 && matches.isEmpty {
                         EmptyStateView(title: "No Downloads Match", systemImage: "arrow.down.circle",
-                                       message: app.isOnline ? "Nothing downloaded matches “\(trimmed)”." : "Nothing downloaded matches “\(trimmed)”. Connect to search your whole library.")
+                                       message: "Nothing downloaded matches “\(trimmed)”.")
                     } else if trimmed.count < 2 {
-                        EmptyStateView(title: app.isOnline ? "Search Your Downloads" : "You're Offline", systemImage: "arrow.down.circle",
-                                       message: app.isOnline ? "Type at least two characters." : "Search what's downloaded on this device. Connect to search your whole library.")
+                        EmptyStateView(title: "Search Your Downloads", systemImage: "arrow.down.circle",
+                                       message: "Type at least two characters.")
+                    }
+                } else if !app.isOnline && visible.isEmpty {
+                    if matches.isEmpty {
+                        EmptyStateView(title: trimmed.count >= 2 ? "No Saved Matches" : "You're Offline",
+                                       systemImage: "magnifyingglass",
+                                       message: trimmed.count >= 2 ? "Connect to search your full library." : "Search your downloads and saved library items.")
                     }
                 } else if let error {
                     EmptyStateView(title: "Search Unavailable", systemImage: "wifi.exclamationmark", message: error)
                     Button("Retry") { retry += 1 }.frame(maxWidth: .infinity)
                 } else {
+                    if showingCached && !visible.isEmpty {
+                        Label("Saved Library Results", systemImage: "externaldrive")
+                            .font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                            .padding(.horizontal)
+                    }
                     ForEach(visible) { hub in
                         HubRow(title: hub.title, items: hub.metadata, wide: hub.type == "episode")
                     }
@@ -1509,15 +1521,22 @@ struct SearchView: View {
         }
         .onChange(of: query) { showAllOffline = false }
         .task(id: "\(query)-\(retry)-\(onDeviceOnly)-\(app.isOnline)-\(historyKey)-\(app.api?.baseURL.absoluteString ?? "")") {
-            hubs = []; error = nil; searching = false
-            // Offline (or filtered to this device), results come from downloads alone.
-            guard let api = app.api, app.isOnline, !onDeviceOnly else { return }
-            guard trimmed.isEmpty || trimmed.count >= 2 else { return }
-            searching = true
+            hubs = []; error = nil; searching = false; showingCached = false
+            guard !onDeviceOnly, let api = app.browseAPI else { return }
+            let term = trimmed
+            guard term.isEmpty || term.count >= 2 else { return }
+            if !term.isEmpty {
+                let saved = await api.cachedSearch(term)
+                guard !Task.isCancelled else { return }
+                hubs = saved
+                showingCached = !saved.isEmpty
+            }
+            guard app.isOnline else { return }
+            searching = visible.isEmpty
             do {
                 try await Task.sleep(for: .milliseconds(350))
                 let result: [PlexHub]
-                if trimmed.isEmpty && mediaMode == .music {
+                if term.isEmpty && mediaMode == .music {
                     let libraries = try await api.sections().filter { mediaMode.includes(section: $0) }
                     var musicHubs: [PlexHub] = []
                     var found: [GenreEntry] = []
@@ -1533,20 +1552,21 @@ struct SearchView: View {
                     var seen = Set<String>()
                     result = musicHubs.filter { seen.insert($0.id).inserted }
                 } else {
-                    result = try await (trimmed.isEmpty ? api.homeHubs() : api.search(trimmed))
+                    result = try await (term.isEmpty ? api.homeHubs() : api.search(term))
                 }
                 try Task.checkCancellation()
-                if trimmed.isEmpty {
+                if term.isEmpty {
                     // Plex suggests rows for empty tags ("More from [no label]"); skip those.
                     let scoped = mediaMode.filter(result).filter { !$0.title.contains("[no ") && !$0.title.contains("[unknown") }
                     let recent = scoped.filter { ($0.hubIdentifier ?? $0.title).lowercased().contains("recent") }
                     suggestions = Array((recent.isEmpty ? scoped : recent).prefix(4))
                 }
-                else { hubs = result }
+                else { hubs = result; showingCached = false }
                 searching = false
             } catch {
                 guard !Task.isCancelled else { return }
-                self.error = error.localizedDescription; searching = false
+                if visible.isEmpty { self.error = error.localizedDescription }
+                searching = false
             }
         }
         .onDisappear { remember() }

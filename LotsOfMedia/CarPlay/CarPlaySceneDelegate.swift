@@ -71,6 +71,7 @@ final class CarPlayController: NSObject, CPNowPlayingTemplateObserver {
     private var recentlyAdded: [PlexMetadata] = []
     private var online = false
     private var stopped = false
+    private var reloadTask: Task<Void, Never>?
     /// Song rows on screen, by rating key, so the playing one shows CarPlay's playing indicator.
     private var songRows: [String: NSHashTable<CPListItem>] = [:]
     private let modeButtons = CarPlayModeButtons()
@@ -93,24 +94,62 @@ final class CarPlayController: NSObject, CPNowPlayingTemplateObserver {
         setUpNowPlaying()
         loadDownloads()
         observeDownloads()
-        Task { await reload() }
+        observeNetwork()
+        refreshConnection()
     }
 
     func stop() {
         stopped = true
+        reloadTask?.cancel()
+        reloadTask = nil
         CPNowPlayingTemplate.shared.remove(self)
     }
 
+    private func observeNetwork() {
+        withObservationTracking {
+            _ = NetworkMonitor.shared.pathGeneration
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self, !self.stopped else { return }
+                self.observeNetwork()
+                self.refreshConnection()
+            }
+        }
+    }
+
+    private func refreshConnection() {
+        reloadTask?.cancel()
+        reloadTask = Task { await reload() }
+    }
+
     private func reload() async {
-        for t in [libraryTemplate, playlistsTemplate] { showMessage("Connecting…", in: t) }
+        for t in [libraryTemplate, playlistsTemplate] where t.sections.isEmpty { showMessage("Connecting…", in: t) }
+        if let api {
+            async let libraries = api.cachedContainer("/library/sections")
+            async let playlists = api.cachedContainer("/playlists")
+            if let saved = await libraries, !stopped, !Task.isCancelled, ServerDirectory.shared.authorizes(api) { showLibrary(saved.directories) }
+            if let saved = await playlists, !stopped, !Task.isCancelled, ServerDirectory.shared.authorizes(api) { showPlaylists(saved.metadata) }
+        }
+        guard !stopped, !Task.isCancelled else { return }
         loadHome()
-        online = await StandaloneServer.connect(force: true) != nil
-        async let played = loadRecentlyPlayed()
-        async let added = loadRecentlyAdded()
-        await loadLibrary()
-        await loadPlaylists()
-        recent = await played
-        recentlyAdded = await added
+        let connection = await StandaloneServer.connect(force: true)
+        guard !stopped, !Task.isCancelled else { return }
+        online = connection != nil
+        async let lists: Void = loadPlaylists()
+        if let api {
+            let sections = await loadLibrary(api: api)
+            let music = sections.filter { $0.type == "artist" }
+            async let played = loadRecentlyPlayed(api: api, sections: music)
+            async let added = loadRecentlyAdded(api: api, sections: music)
+            let (tracks, albums) = await (played, added)
+            guard !stopped, !Task.isCancelled, ServerDirectory.shared.authorizes(api) else { return }
+            recent = tracks
+            recentlyAdded = albums
+        } else {
+            showMessage("Sign in to LotsOfMedia on your iPhone first.", in: libraryTemplate)
+        }
+        await lists
+        guard !stopped, !Task.isCancelled else { return }
         loadHome()
         // Nothing reachable and nothing cached: start where there's music.
         if !online, playlists.isEmpty, !downloadedTracks.isEmpty {
@@ -207,13 +246,13 @@ final class CarPlayController: NSObject, CPNowPlayingTemplateObserver {
 
     private func openAlbum(_ album: PlexMetadata) async {
         guard let api else { return }
-        let tracks = (try? await api.children(album.ratingKey)) ?? []
+        let tracks = (try? await api.children(album.ratingKey, cachedFirst: true)) ?? []
+        guard !stopped, ServerDirectory.shared.authorizes(api) else { return }
         guard !tracks.isEmpty else { return showAlert("This album is empty.") }
         pushTracks(title: album.title, tracks: tracks, numbered: true, album: album)
     }
 
-    private func loadRecentlyAdded() async -> [PlexMetadata] {
-        guard let api, let sections = try? await api.sections().filter({ $0.type == "artist" }) else { return [] }
+    private func loadRecentlyAdded(api: PlexServerAPI, sections: [PlexDirectory]) async -> [PlexMetadata] {
         var albums: [PlexMetadata] = []
         for section in sections {
             albums += (try? await api.page("/library/sections/\(section.key)/all", start: 0, size: 12, query: [
@@ -270,8 +309,7 @@ final class CarPlayController: NSObject, CPNowPlayingTemplateObserver {
         pushTracks(title: mix.title, tracks: tracks)
     }
 
-    private func loadRecentlyPlayed() async -> [PlexMetadata] {
-        guard let api, let sections = try? await api.sections().filter({ $0.type == "artist" }) else { return [] }
+    private func loadRecentlyPlayed(api: PlexServerAPI, sections: [PlexDirectory]) async -> [PlexMetadata] {
         var played: [PlexMetadata] = []
         for section in sections {
             played += ((try? await api.page("/library/sections/\(section.key)/all", start: 0, size: 16, query: [
@@ -283,9 +321,18 @@ final class CarPlayController: NSObject, CPNowPlayingTemplateObserver {
 
     // MARK: Library
 
-    private func loadLibrary() async {
-        guard let api else { return showMessage("Sign in to LotsOfMedia on your iPhone first.", in: libraryTemplate) }
-        guard let all = try? await api.sections() else { return showUnavailable("your libraries", in: libraryTemplate) }
+    private func loadLibrary(api: PlexServerAPI) async -> [PlexDirectory] {
+        let all = try? await api.sections()
+        guard !stopped, !Task.isCancelled, ServerDirectory.shared.authorizes(api) else { return [] }
+        guard let all else {
+            showUnavailable("your libraries", in: libraryTemplate)
+            return []
+        }
+        showLibrary(all)
+        return all
+    }
+
+    private func showLibrary(_ all: [PlexDirectory]) {
         let sections = all.filter { $0.type == "artist" }
         guard !sections.isEmpty else { return showMessage("No music libraries found.", in: libraryTemplate) }
         let listSections = sections.map { section in
@@ -315,7 +362,8 @@ final class CarPlayController: NSObject, CPNowPlayingTemplateObserver {
         guard let api else { return }
         let all = (try? await api.page("/library/sections/\(section.key)/all", start: 0, size: 5000, query: [
             URLQueryItem(name: "type", value: "\(type)"), URLQueryItem(name: "sort", value: "titleSort"),
-        ]).metadata) ?? []
+        ], cachedFirst: true).metadata) ?? []
+        guard !stopped, ServerDirectory.shared.authorizes(api) else { return }
         guard !all.isEmpty else { return showAlert("Nothing here yet.") }
         let groups = CarPlayAlphabet.groups(all)
         if all.count < maxItems {
@@ -341,10 +389,12 @@ final class CarPlayController: NSObject, CPNowPlayingTemplateObserver {
         item(m, detail: m.kind == .album ? [m.parentTitle, m.year.map(String.init)].compactMap { $0 }.joined(separator: " · ") : nil) { [weak self] in
             guard let self, let api = self.api else { return }
             if m.kind == .artist {
-                let albums = (try? await api.children(m.ratingKey)) ?? []
+                let albums = (try? await api.children(m.ratingKey, cachedFirst: true)) ?? []
+                guard !self.stopped, ServerDirectory.shared.authorizes(api) else { return }
                 self.pushAlbumList(title: m.title, albums: albums, artistKey: m.ratingKey)
             } else {
-                let tracks = (try? await api.children(m.ratingKey)) ?? []
+                let tracks = (try? await api.children(m.ratingKey, cachedFirst: true)) ?? []
+                guard !self.stopped, ServerDirectory.shared.authorizes(api) else { return }
                 self.pushTracks(title: m.title, tracks: tracks, numbered: true, album: m)
             }
         }
@@ -354,7 +404,13 @@ final class CarPlayController: NSObject, CPNowPlayingTemplateObserver {
 
     private func loadPlaylists() async {
         guard let api else { return showMessage("Sign in to LotsOfMedia on your iPhone first.", in: playlistsTemplate) }
-        guard let all = try? await api.playlists() else { return showUnavailable("playlists", in: playlistsTemplate) }
+        let all = try? await api.playlists()
+        guard !stopped, !Task.isCancelled, ServerDirectory.shared.authorizes(api) else { return }
+        guard let all else { return showUnavailable("playlists", in: playlistsTemplate) }
+        showPlaylists(all)
+    }
+
+    private func showPlaylists(_ all: [PlexMetadata]) {
         playlists = MusicPlaylists.recentlyPlayedFirst(PlaylistPlays.applying(to: all, serverID: serverID ?? ""))
         SiriMedia.updateVocabulary(playlists: playlists)
         guard !playlists.isEmpty else { return showMessage("No music playlists.", in: playlistsTemplate) }
@@ -568,10 +624,12 @@ final class CarPlayController: NSObject, CPNowPlayingTemplateObserver {
     nonisolated func nowPlayingTemplateUpNextButtonTapped(_ nowPlayingTemplate: CPNowPlayingTemplate) {
         MainActor.assumeIsolated {
             let upcoming = player.upcoming
-            let base = player.queue.count - upcoming.count
             guard !upcoming.isEmpty else { return showAlert("Nothing else in the queue.") }
-            let items = upcoming.prefix(maxItems).enumerated().map { i, entry in
-                trackItem(entry.track) { [weak self] in self?.player.skip(to: base + i) }
+            let items = upcoming.prefix(maxItems).map { entry in
+                trackItem(entry.track) { [weak self] in
+                    guard let self, let index = self.player.queue.firstIndex(where: { $0.id == entry.id }) else { return }
+                    self.player.skip(to: index)
+                }
             }
             push(CPListTemplate(title: "Up Next", sections: [CPListSection(items: Array(items))]))
         }

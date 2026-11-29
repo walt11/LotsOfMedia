@@ -1,3 +1,4 @@
+import AVFoundation
 import CarPlay
 import XCTest
 import Intents
@@ -15,6 +16,62 @@ final class CarPlayTests: XCTestCase {
     }
     private func track(_ key: String, _ title: String = "Song", artist: String? = nil) throws -> PlexMetadata {
         try item(#"{"ratingKey":"\#(key)","type":"track","title":"\#(title)"\#(artist.map { #","grandparentTitle":"\#($0)""# } ?? "")}"#)
+    }
+
+    @MainActor func testRapidNextKeepsThePreparedItemAndLoadsTheFinalSelection() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 8_000, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 64_000))
+        buffer.frameLength = buffer.frameCapacity
+        let samples = try XCTUnwrap(buffer.floatChannelData?[0])
+        for sample in 0..<Int(buffer.frameLength) { samples[sample] = 0 }
+        do {
+            let out = try AVAudioFile(forWriting: folder.appendingPathComponent("fixture.wav"), settings: format.settings)
+            try out.write(from: buffer)
+        }
+        let serverID = UUID().uuidString
+        ServerDirectory.shared.upsert(PlexServer(name: "Music Test", clientIdentifier: serverID,
+                                               accessToken: nil, owned: false,
+                                               connections: [.init(uri: folder.absoluteString, local: true, relay: false)],
+                                               isManual: true))
+        let prefs = MediaPreferences.shared
+        let previous = (prefs.musicBitrate, prefs.musicFadeSeconds, prefs.musicCrossfadeSeconds)
+        prefs.musicBitrate = 0
+        prefs.musicFadeSeconds = 0
+        prefs.musicCrossfadeSeconds = 0
+        let audio = AudioPlayer.shared
+        let player = try XCTUnwrap(audio.playbackPlayer as? AVQueuePlayer)
+        defer {
+            audio.stop()
+            ServerDirectory.shared.remove(id: serverID)
+            (prefs.musicBitrate, prefs.musicFadeSeconds, prefs.musicCrossfadeSeconds) = previous
+        }
+        let tracks = try (0..<4).map { number in
+            try item(#"""
+            {"ratingKey":"\#(number)","type":"track","title":"Track \#(number)","duration":8000,
+             "Media":[{"id":1,"container":"wav","audioCodec":"pcm","Part":[{"id":1,"key":"/fixture.wav",
+             "Stream":[{"id":1,"streamType":2,"gain":0}]}]}]}
+            """#)
+        }
+        audio.play(tracks, serverID: serverID)
+        for _ in 0..<60 where player.items().count < 2 { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(player.items().count, 2)
+        let prepared = try XCTUnwrap(player.items().last)
+        audio.next()
+        XCTAssertTrue(player.currentItem === prepared, "Next should reuse the existing player item")
+        audio.next()
+        audio.next()
+        XCTAssertEqual(audio.current?.track.ratingKey, "3")
+        for _ in 0..<60 where player.timeControlStatus != .playing { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(player.timeControlStatus, .playing)
+        XCTAssertEqual(audio.current?.track.ratingKey, "3")
+
+        audio.skip(to: 0, startAt: 3.5)
+        for _ in 0..<60 where player.timeControlStatus != .playing { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(player.timeControlStatus, .playing)
+        XCTAssertGreaterThanOrEqual(player.currentTime().seconds, 3.4, "A resumed stream should start at the saved position")
     }
 
     func testUsesSavedServerOrTheSameDefaultAsThePhone() {

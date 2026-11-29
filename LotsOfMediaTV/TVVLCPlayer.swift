@@ -49,7 +49,12 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
     private var index: Int
     private let resumeFirst: Bool
     private let session: TVSession
-    private let playbackAPI: PlexServerAPI?
+    private var playbackAPI: PlexServerAPI?
+    private let stallWatch = PlaybackStallWatch()
+    private var recoveryTask: Task<Void, Never>?
+    private var recoveryQuality: StreamingQuality?
+    private var recoveryAttempts = 0
+    private var playbackRequested = false
     var onFinish: () -> Void = {}
     private var markers: [PlexMarker] = []
     private var skipTarget: Int?
@@ -82,7 +87,7 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
         mediaPlayer.drawable = drawable
         self.drawable = drawable
         sleepObserver = NotificationCenter.default.addObserver(forName: .tvSleepTimerFired, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.mediaPlayer.pause() }
+            MainActor.assumeIsolated { self?.pausePlayback() }
         }
         // The stream can drop while the app is at the Home Screen: pick it up again where it stopped.
         foregroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
@@ -96,7 +101,7 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
         backgroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, !self.stopped, self.mediaPlayer.isPlaying || self.isBuffering else { return }
-                self.mediaPlayer.pause()
+                self.pausePlayback()
                 self.report(force: true)
             }
         }
@@ -106,25 +111,32 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
     }
 
     /// `startMs` starts at a given point instead (a retry where it stopped).
-    private func load(_ i: Int, resume: Bool, startMs: Int? = nil) async {
+    private func load(_ i: Int, resume: Bool, startMs: Int? = nil, recovering: Bool = false) async {
         guard !stopped, let api = playbackAPI, queue.indices.contains(i) else { return onFinish() }
+        stallWatch.cancel()
+        if !recovering {
+            closeConversion()
+            recoveryTask?.cancel(); recoveryTask = nil
+            recoveryQuality = nil
+            recoveryAttempts = 0
+        }
+        var loaded = recovering ? (current ?? queue[i]) : queue[i]
         index = i
         let id = UUID()
         loadID = id
-        var loaded = ((try? await api.metadata(queue[i].ratingKey)) ?? queue[i]).usingPlaybackVersion(of: queue[i])
+        if loaded.primaryPart?.key == nil, let fresh = try? await api.metadata(loaded.ratingKey, cachedFirst: true) {
+            loaded = fresh.usingPlaybackVersion(of: loaded)
+        }
         guard !stopped, id == loadID else { return }
         // The remembered languages, set on the server first so the file opens on them.
         let scope = TVLanguagePreference.scope(session: session)
         languageScope = scope
-        if let partID = loaded.primaryPart?.id,
-           let change = LanguagePreference.change(for: loaded.primaryPart, audio: TVLanguagePreference.audio(scope: scope),
+        if let change = LanguagePreference.change(for: loaded.primaryPart, audio: TVLanguagePreference.audio(scope: scope),
                                                   subtitle: TVLanguagePreference.subtitle(scope: scope)) {
-            try? await api.selectStreams(partID: partID, audioStreamID: change.audioStreamID, subtitleStreamID: change.subtitleStreamID)
-            let key = loaded.ratingKey
-            let fresh = (try? await LibraryCache.$requireFresh.withValue(true) { try await api.metadata(key) }) ?? nil
-            if let fresh { loaded = fresh.usingPlaybackVersion(of: queue[i]) }
+            loaded = await api.playbackSelection(loaded, applying: change)
             guard !stopped, id == loadID else { return }
         }
+        guard !recovering || playbackRequested else { return }
         let item = loaded
         current = item
         markers = item.markers
@@ -142,7 +154,13 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
             if !stopped, loadID == id { upNext = next }
         }
 
-        guard let url = PlaybackDecider.directURL(api: api, item: item) else {
+        let burnedSubtitle = recoveryQuality == nil ? nil : TVPlaybackReporting.burnSubtitleID(for: item)
+        let url = recoveryQuality.map {
+            PlaybackDecider.transcodeURL(api: api, item: item, quality: $0, sessionID: sessionID,
+                                         isLocal: session.isLocalConnection, burnSubtitleID: burnedSubtitle,
+                                         allowHEVC: false)
+        } ?? PlaybackDecider.directURL(api: api, item: item)
+        guard let url else {
             errorMessage = "This item has no playable file."
             return
         }
@@ -156,23 +174,71 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
         if timeMs > 0 { media.addOption(":start-time=\(Double(timeMs) / 1000)") }
         // Open on the chosen audio track rather than switching once playing: switching right
         // after a resume restarts the audio decoder mid-seek, which can leave it out of sync.
-        if let n = VLCTrackChoice.audioIndex(in: item) { media.addOption(":audio-track=\(n)") }
+        if recoveryQuality == nil, let n = VLCTrackChoice.audioIndex(in: item) { media.addOption(":audio-track=\(n)") }
         if TVAudioOutput.passthrough { media.addOption(":spdif") }
         mediaPlayer.media = media
+        playbackRequested = true
         if UIApplication.shared.applicationState == .background { startOnReturn = true } else { mediaPlayer.play() }
+        stallWatch.start(position: { [weak self] in
+            guard let self, self.playbackRequested, !self.ending,
+                  UIApplication.shared.applicationState != .background else { return nil }
+            return Double(self.timeMs) / 1000
+        }, stalled: { [weak self] in self?.recoverStream() })
         mediaPlayer.rate = speed
         mediaPlayer.currentAudioPlaybackDelay = audioDelayMs * 1000
         mediaPlayer.audio?.passthrough = TVAudioOutput.passthrough
         if TVAudioOutput.stereoOnly { mediaPlayer.audioChannel = 1 }   // VLCAudioChannelStereo
-        for s in item.primaryPart?.subtitleStreams ?? [] {
+        for s in item.primaryPart?.subtitleStreams ?? [] where s.id != burnedSubtitle {
             if let key = s.key { mediaPlayer.addPlaybackSlave(api.url(key, query: PlexClient.queryItems(token: api.token)), type: .subtitle, enforce: false) }
         }
         updateNowPlaying()
+        if !recovering, item.markers.isEmpty {
+            Task {
+                guard let fresh = try? await api.metadata(item.ratingKey),
+                      !stopped, loadID == id else { return }
+                markers = fresh.markers
+                current?.markers = fresh.markers
+            }
+        }
     }
 
     // MARK: Controls
 
-    func togglePlay() { mediaPlayer.isPlaying ? mediaPlayer.pause() : mediaPlayer.play() }
+    func togglePlay() {
+        if playbackRequested { pausePlayback() }
+        else { playbackRequested = true; mediaPlayer.play() }
+    }
+
+    private func pausePlayback() { playbackRequested = false; mediaPlayer.pause() }
+
+    private func closeConversion() {
+        guard recoveryQuality != nil, let api = playbackAPI else { return }
+        let sid = sessionID
+        Task { await api.stopTranscode(sessionID: sid) }
+    }
+
+    private func recoverStream() {
+        guard !stopped, !ending, playbackRequested, recoveryTask == nil, let oldAPI = playbackAPI else { return }
+        stallWatch.cancel()
+        guard recoveryAttempts < 3 else {
+            pausePlayback()
+            isBuffering = false
+            errorMessage = "The connection is too slow to continue."
+            return
+        }
+        let id = loadID, resumeAt = max(0, timeMs)
+        recoveryAttempts += 1
+        recoveryTask = Task { [weak self] in
+            let route = (try? await ConnectionResolver.playbackRoute(replacing: oldAPI)) ?? oldAPI
+            guard let self, !Task.isCancelled, !self.stopped, self.loadID == id else { return }
+            self.recoveryTask = nil
+            guard self.playbackRequested, ServerDirectory.shared.authorizes(oldAPI) else { return }
+            self.closeConversion()
+            self.playbackAPI = route
+            self.recoveryQuality = (self.recoveryQuality ?? .original).lowerForStall
+            await self.load(self.index, resume: false, startMs: resumeAt, recovering: true)
+        }
+    }
     func skip(seconds: Int) {
         if seconds >= 0 { mediaPlayer.jumpForward(Int32(seconds)) } else { mediaPlayer.jumpBackward(Int32(-seconds)) }
     }
@@ -200,10 +266,10 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
     /// After an error: reload this item where it stopped.
     func retry() {
         guard !stopped, queue.indices.contains(index) else { return }
-        let resumeAt = timeMs
-        // Started at the point by the opening itself; a seek while VLC is still opening the
-        // file can leave the sound out of step with the picture.
-        Task { await load(index, resume: false, startMs: resumeAt > 0 ? resumeAt : nil) }
+        recoveryAttempts = 0
+        playbackRequested = true
+        ending = false
+        recoverStream()
     }
     func hideUpNext() { upNextHidden = true; upNextLeft = nil }
 
@@ -229,6 +295,9 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
     func stop() {
         guard !stopped else { return }
         stopped = true
+        stallWatch.cancel()
+        recoveryTask?.cancel()
+        closeConversion()
         // Already reported as finished, if it played to its end.
         let item = ending ? nil : current, time = timeMs, id = sessionID, api = playbackAPI
         mediaPlayer.stop()
@@ -261,13 +330,11 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
         switch state {
         case .buffering, .opening: setBuffering(true)
         case .playing: setBuffering(false); if !isPlaying { isPlaying = true }
-        case .paused: if isPlaying { isPlaying = false }; setBuffering(false)
+        case .paused: playbackRequested = false; if isPlaying { isPlaying = false }; setBuffering(false)
         case .ended, .stopped:
             isPlaying = false
-            if !stopped, state == .ended || (durationMs > 0 && timeMs > durationMs - 3000) { itemEnded() }
-        case .error:
-            isBuffering = false
-            errorMessage = "This file couldn't be played."
+            if !stopped, state == .ended || (durationMs > 0 && timeMs > durationMs - 3000) { stallWatch.cancel(); itemEnded() }
+        case .error: recoverStream()
         default: break
         }
         // VLC draws its own picture, so tvOS doesn't know a video is playing: keep the TV awake.

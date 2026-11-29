@@ -69,6 +69,16 @@ final class AppState {
         set { MediaPreferences.shared.videoQuality = newValue }
     }
 
+    var effectiveVideoQuality: StreamingQuality {
+        let network = NetworkMonitor.shared
+        if network.isConstrained { return .limited(streamingQuality, to: .q05) }
+        let relay = selectedServer?.connections.first { $0.uri == api?.baseURL.absoluteString }?.relay == true
+        if network.usesCellular || network.isExpensive || relay {
+            return .limited(streamingQuality, to: .q1)
+        }
+        return streamingQuality
+    }
+
     var selectedServer: PlexServer? { servers.first { $0.id == selectedServerID } }
     var isSignedIn: Bool { accountToken != nil }
     var needsOnboarding: Bool { accountToken == nil && servers.isEmpty }
@@ -285,33 +295,43 @@ final class AppState {
     }
 
     @ObservationIgnored private var connectTask: Task<Void, Never>?
+    @ObservationIgnored private var connectAttempt: UUID?
+    @ObservationIgnored private var connectPath: Int?
+    @ObservationIgnored private var connectServerID: String?
 
-    /// Network changes, foregrounding and launch can all ask to connect at once;
-    /// they share one in-flight attempt instead of racing each other.
+    /// Network changes, foregrounding and launch share an attempt for the same server and path.
     func connect() async {
-        if let running = connectTask {
+        let path = NetworkMonitor.shared.pathGeneration
+        if let running = connectTask, connectPath == path, connectServerID == selectedServerID {
             await running.value
-            // Done if that attempt was for the server that's selected now.
-            if selectedServer == nil || (api?.serverID == selectedServerID && status == .connected) { return }
+            return
         }
         let generation = sessionGeneration
+        connectTask?.cancel()
+        let attempt = UUID()
+        connectAttempt = attempt
+        connectPath = path
+        connectServerID = selectedServerID
         let task = Task { await performConnect() }
         connectTask = task
         await task.value
-        if generation == sessionGeneration { connectTask = nil }
+        if generation == sessionGeneration, connectAttempt == attempt { connectTask = nil }
     }
 
     private func performConnect() async {
+        guard !Task.isCancelled else { return }
         let generation = sessionGeneration
         guard let server = selectedServer else { status = .idle; return }
         guard NetworkMonitor.shared.isConnected else {
             status = .failed("No network connection")
             return
         }
+        let path = NetworkMonitor.shared.pathGeneration
         status = .connecting
         do {
             let uri = try await ConnectionResolver.resolve(server)
-            guard generation == sessionGeneration, !Task.isCancelled, server.id == selectedServerID, let url = URL(string: uri) else { return }
+            guard generation == sessionGeneration, !Task.isCancelled, server.id == selectedServerID,
+                  path == NetworkMonitor.shared.pathGeneration, let url = URL(string: uri) else { return }
             api = PlexServerAPI(baseURL: url, token: server.accessToken, serverID: server.id)
             isLocalConnection = server.connections.first { $0.uri == uri }?.local ?? Self.looksLocal(url)
             status = .connected
@@ -325,7 +345,8 @@ final class AppState {
             }
             DownloadManager.shared.pump()
         } catch {
-            guard generation == sessionGeneration, !Task.isCancelled, server.id == selectedServerID else { return }
+            guard generation == sessionGeneration, !Task.isCancelled, server.id == selectedServerID,
+                  path == NetworkMonitor.shared.pathGeneration else { return }
             // Keep a best-effort API so cached endpoints can still be tried.
             api = ServerDirectory.shared.api(for: server.id)
             status = .failed(error.localizedDescription)

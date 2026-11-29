@@ -161,7 +161,11 @@ struct TVDetailView: View {
                 Button { playQueue(tracks) } label: { Label("Play", systemImage: "play.fill") }
                     .focused($primaryFocused)
                 Button { playQueue(tracks.shuffled()) } label: { Label("Shuffle", systemImage: "shuffle") }
-            } else if shown.kind == .artist {
+            }
+            if shown.kind == .playlist {
+                TVHomePinButton(pin: .playlist(shown))
+            }
+            if shown.kind == .artist {
                 Button {
                     Task {
                         guard let api = session.api, let all = try? await api.allLeaves(shown.ratingKey), !all.isEmpty else { return }

@@ -91,9 +91,17 @@ final class AudioPlayer {
     @ObservationIgnored private let player = AVQueuePlayer()
     /// The AVPlayerItem for `current` (the queue player may already be on the next one).
     @ObservationIgnored private var loadedItem: AVPlayerItem?
+    @ObservationIgnored private var loadedFades: Task<Void, Never>?
     /// The next song, already queued behind the current one.
-    @ObservationIgnored private var prepared: (entryID: UUID, item: AVPlayerItem, transcode: Bool, sessionID: String)?
+    private struct PreparedTrack {
+        let entry: Entry
+        let item: AVPlayerItem
+        let source: Source
+        let fades: Task<Void, Never>?
+    }
+    @ObservationIgnored private var prepared: PreparedTrack?
     @ObservationIgnored private var preparedObservation: NSKeyValueObservation?
+    @ObservationIgnored private var pendingLoad: Task<Void, Never>?
     /// Where to start once a restored session is resumed.
     @ObservationIgnored private var pendingStart: Double?
     @ObservationIgnored private var lastSave = Date.distantPast
@@ -122,17 +130,18 @@ final class AudioPlayer {
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var endObserver: NSObjectProtocol?
     @ObservationIgnored private var failObserver: NSObjectProtocol?
+    @ObservationIgnored private var stallObserver: NSObjectProtocol?
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
     @ObservationIgnored private var rateObservation: NSKeyValueObservation?
     @ObservationIgnored private var sessionID = UUID().uuidString
     @ObservationIgnored private var lastReport = Date.distantPast
-    @ObservationIgnored private var usingTranscode = false
+    @ObservationIgnored private var activeSource: Source?
+    private var usingTranscode: Bool { activeSource?.transcode == true }
     /// Sound Check: each song's gain (dB) from the server's loudness analysis, by server and rating key.
     @ObservationIgnored private var gains: [String: Double] = [:]
     private static func gainKey(_ entry: Entry) -> String { entry.serverID + "|" + entry.track.ratingKey }
     @ObservationIgnored private var gainRequested: Set<String> = []
-    /// The server conversion behind the current song, ended on the server once it's replaced.
-    @ObservationIgnored private var activeTranscode: (sessionID: String, serverID: String)?
+    @ObservationIgnored private var absentGains: [String: Date] = [:]
     @ObservationIgnored private var triedFallback = false
     /// The song's conversion was restarted once (the server ends one left paused a long time).
     @ObservationIgnored private var restartedConversion = false
@@ -146,14 +155,24 @@ final class AudioPlayer {
     @ObservationIgnored private var volumeRamp: Task<Void, Never>?
     /// The queued next song failed (an idle conversion the server ended): try again near the end.
     @ObservationIgnored private var preparedFailed = false
-    /// The Sound Check level last set from a known gain. A song whose gain isn't known yet plays
-    /// at this, never at whatever a crossfade left the player at (the end of one is silence).
-    @ObservationIgnored private var levelVolume: Float = 1
+    @ObservationIgnored private var retriedPreload = false
     /// A song that should be playing but hasn't moved (a stream the server stopped feeding):
     /// started when the player starts waiting, cancelled once it plays or pauses.
     @ObservationIgnored private var stallWatch: Task<Void, Never>?
     /// The current song was already reloaded once after stalling.
-    @ObservationIgnored private var restartedStalled = false
+    @ObservationIgnored private var stallRecoveryAttempts = 0
+    @ObservationIgnored private var stalledItem: AVPlayerItem?
+    @ObservationIgnored private var wantsMusicPlayback = false
+    @ObservationIgnored private var retryTask: Task<Void, Never>?
+    @ObservationIgnored private var streamRetry: StreamRetry?
+    @ObservationIgnored private var pendingItemPosition: Double?
+    private struct StreamRetry {
+        let entryID: UUID
+        let position: Double
+        let transcode: Bool
+        let bitrate: Int
+    }
+    @ObservationIgnored private var reducedQuality: (path: Int, preference: Int, bitrate: Int)?
     /// How long a song may wait without moving before it's reloaded.
     nonisolated static let stallSeconds: Double = 12
 
@@ -161,7 +180,7 @@ final class AudioPlayer {
         player.automaticallyWaitsToMinimizeStalling = true
         player.defaultRate = speed
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 1, preferredTimescale: 600), queue: .main) { [weak self] t in
-            Task { @MainActor in self?.tick(t) }
+            MainActor.assumeIsolated { self?.tick(t) }
         }
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] note in
             let ended = note.object as? AVPlayerItem
@@ -175,21 +194,45 @@ final class AudioPlayer {
         failObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: nil, queue: .main) { [weak self] note in
             let failed = note.object as? AVPlayerItem
             Task { @MainActor in
-                guard let self, let failed, failed === self.loadedItem, PlaybackFocus.owns(self.player) else { return }
+                guard let self, let failed, self.wantsMusicPlayback, failed === self.loadedItem, PlaybackFocus.owns(self.player) else { return }
                 self.handleItemFailure(failed)
             }
         }
-        rateObservation = player.observe(\.timeControlStatus) { [weak self] p, _ in
-            let playing = Self.countsAsPlaying(p.timeControlStatus)
+        stallObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.playbackStalledNotification, object: nil, queue: .main) { [weak self] note in
+            let item = note.object as? AVPlayerItem
+            Task { @MainActor in
+                guard let self, let item, self.wantsMusicPlayback, self.loadedItem === item,
+                      self.player.currentItem === item, self.activeSource?.api != nil,
+                      PlaybackFocus.owns(self.player) else { return }
+                self.stalledItem = item
+                self.isPlaying = true
+                self.watchForStall()
+            }
+        }
+        NetworkMonitor.shared.onChange { [weak self] _ in self?.networkChanged() }
+        rateObservation = player.observe(\.timeControlStatus) { [weak self] _, _ in
             Task { @MainActor in
                 guard let self else { return }
-                if self.player.timeControlStatus == .playing {
-                    PlaybackFocus.claim(self.player)
-                    if self.errorMessage == Self.stalledMessage { self.errorMessage = nil }
+                let status = self.player.timeControlStatus
+                let playing = Self.countsAsPlaying(status) || self.pendingLoad != nil || self.startGate != nil
+                    || self.streamRetry != nil || self.stalledItem != nil
+                if status == .playing, self.player.currentItem === self.loadedItem {
+                    self.errorMessage = nil
+                    self.prepareNext()
+                }
+                if status == .waitingToPlayAtSpecifiedRate, let prepared = self.prepared,
+                   prepared.source.api != nil, self.player.currentItem === self.loadedItem {
+                    self.discardPreparedTrack()
+                    self.cancelCrossfade()
                 }
                 // Paused from anywhere (sleep timer, another app, a remote): the overlap stops too.
                 if self.player.timeControlStatus == .paused, self.crossfade != nil { self.cancelCrossfade() }
-                if self.isPlaying != playing { self.isPlaying = playing; self.report() }
+                if self.isPlaying != playing {
+                    self.isPlaying = playing
+                    if let item = self.loadedItem, self.player.currentItem === item { self.report() }
+                }
+                if status == .playing, self.player.currentItem === self.loadedItem,
+                   Date().timeIntervalSince(self.lastReport) > 10 { self.report() }
                 // Now Playing's rate follows the player itself (buffering reads as stopped), so it
                 // must refresh on every change — including buffering → playing, where isPlaying
                 // stays true — or the lock-screen and CarPlay progress would stay frozen.
@@ -215,7 +258,7 @@ final class AudioPlayer {
     var diagnosticsInput: DiagnosticsBuilder.Input? {
         guard let entry = current else { return nil }
         let local = DownloadManager.shared.localFileURL(serverID: entry.serverID, ratingKey: entry.track.ratingKey) != nil && !usingTranscode
-        let bitrate = MediaPreferences.shared.musicBitrate
+        let bitrate = activeSource?.bitrate ?? MediaPreferences.shared.musicBitrate
         return DiagnosticsBuilder.Input(item: entry.track, serverID: entry.serverID,
                                         mode: local ? "Downloaded" : usingTranscode ? "Converting" : "Direct Play",
                                         isDownloaded: local, isConverting: usingTranscode,
@@ -369,22 +412,48 @@ final class AudioPlayer {
     func toggle() { isPlaying ? pause() : resume() }
 
     func pause() {
+        wantsMusicPlayback = false
         cancelCrossfade()
+        cancelStreamRetry()
+        stalledItem = nil
+        stallWatch?.cancel(); stallWatch = nil
+        pendingLoad?.cancel(); pendingLoad = nil
         startGate?.cancel(); startGate = nil
         player.pause()
-        report(state: "paused")
+        isPlaying = false
+        if loadedItem != nil { report(state: "paused") }
         saveSession()
     }
 
     func resume() {
+        guard current != nil else { return }
+        wantsMusicPlayback = true
         PlaybackFocus.claim(player)
+        if streamRetry != nil { retryWhenConnected(); return }
+        guard pendingLoad == nil, startGate == nil else { return }
         guard loadedItem != nil else {
             // Restored session (or a finished queue): load the song, at the saved spot if any.
             if !queue.isEmpty { let start = pendingStart ?? 0; pendingStart = nil; skip(to: index, startAt: start) }
             return
         }
+        if activeSource?.api != nil, NetworkMonitor.shared.isConnected, !MediaPreferences.shared.streamAllowed(.music) {
+            enforceCellularPreference()
+            return
+        }
+        if let source = activeSource, source.api != nil, player.timeControlStatus != .playing,
+           source.path != NetworkMonitor.shared.pathGeneration {
+            beginStreamRetry(position: resumePosition, transcode: source.transcode, bitrate: preferredStreamingBitrate)
+            return
+        }
+        if let item = loadedItem, item.status == .failed {
+            handleItemFailure(item)
+            return
+        }
         try? AVAudioSession.sharedInstance().setActive(true)
-        if let item = loadedItem, needsGate(for: current) { return startWhenReady(item) }
+        applySoundCheck()
+        if let item = loadedItem, loadedFades != nil || pendingItemPosition != nil || needsGate(for: current) {
+            return startWhenReady(item, fades: loadedFades)
+        }
         player.play()
     }
 
@@ -395,11 +464,27 @@ final class AudioPlayer {
     }
 
     func seek(to seconds: Double) {
-        if loadedItem == nil, !queue.isEmpty { pendingStart = seconds; currentTime = seconds; return }
+        if loadedItem == nil, !queue.isEmpty {
+            pendingStart = seconds
+            currentTime = seconds
+            if let retry = streamRetry {
+                streamRetry = StreamRetry(entryID: retry.entryID, position: seconds, transcode: retry.transcode, bitrate: retry.bitrate)
+            }
+            return
+        }
+        guard let item = loadedItem else { return }
+        if pendingItemPosition != nil {
+            pendingItemPosition = seconds
+            currentTime = seconds
+            item.cancelPendingSeeks()
+            if isPlaying { startWhenReady(item, fades: loadedFades) }
+            updateNowPlaying()
+            return
+        }
         cancelCrossfade()
-        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600)) { [weak self] _ in
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600)) { [weak self] completed in
             Task { @MainActor in
-                guard let self, let item = self.loadedItem, item.status == .readyToPlay else { return }
+                guard completed, let self, self.loadedItem === item, item.status == .readyToPlay else { return }
                 self.scheduleCrossfade(for: item)
             }
         }
@@ -408,13 +493,18 @@ final class AudioPlayer {
     }
 
     func stop() {
+        wantsMusicPlayback = false
         if PlaybackSleepTimer.shared.isSet(for: player) { PlaybackSleepTimer.shared.cancel() }
-        report(state: "stopped")
+        if loadedItem != nil { report(state: "stopped") }
         cancelCrossfade()
+        cancelStreamRetry()
+        pendingLoad?.cancel(); pendingLoad = nil
+        startGate?.cancel(); startGate = nil
+        stallWatch?.cancel(); stallWatch = nil
+        volumeRamp?.cancel(); volumeRamp = nil
         player.pause()
         clearPlayerItems()
-        endTranscode(activeTranscode)
-        activeTranscode = nil
+        replaceSource(nil)
         queue = []
         index = 0
         isPlaying = false
@@ -450,15 +540,20 @@ final class AudioPlayer {
     /// a next song that is a file (direct or downloaded): conversions can't be joined mid-song.
     private func startCrossfade(seconds: Double) {
         guard crossfade == nil, isPlaying, repeatMode != .one, !PlaybackSleepTimer.shared.endsWithItem(for: player),
-              let p = prepared, !p.transcode, let entry = queue.first(where: { $0.id == p.entryID }),
-              let src = source(for: entry, forceTranscode: false), !src.transcode else { return }
-        let helper = AVPlayer(playerItem: AVPlayerItem(asset: AVURLAsset(url: src.url)))
+              let p = prepared, !p.source.transcode,
+              p.source.api == nil || !NetworkMonitor.shared.isConstrained else { return }
+        if p.source.api != nil {
+            let network = NetworkMonitor.shared
+            guard !network.usesCellular, !network.isExpensive, stalledItem == nil,
+                  let loadedItem, hasBuffer(in: loadedItem, seconds: seconds) else { return }
+        }
+        let entry = p.entry
+        let helper = AVPlayer(playerItem: AVPlayerItem(asset: p.item.asset))
         helper.volume = 0
         helper.automaticallyWaitsToMinimizeStalling = true
         helper.play()
         let outgoing = player.volume
-        let incoming: Float = MediaPreferences.shared.musicSoundCheck
-            ? ((gains[Self.gainKey(entry)] ?? Self.gain(of: entry.track)).map { Float(min(1, pow(10, $0 / 20))) } ?? 1) : 1
+        let incoming = MediaPreferences.shared.musicSoundCheck ? Self.soundCheckVolume(gain: gain(for: entry)) : 1
         let ramp = Task { @MainActor [weak self] in
             // The old song keeps its volume until the new one is actually playing. If it isn't
             // within half the fade (slow network) or it fails, the overlap is dropped and the
@@ -477,8 +572,8 @@ final class AudioPlayer {
                 guard !Task.isCancelled, let self, self.crossfade?.player === helper,
                       self.player.timeControlStatus != .paused else { return }
                 if helper.currentItem?.status == .failed { return self.cancelCrossfade() }
-                // Hold the mix while the new song rebuffers.
-                guard helper.timeControlStatus == .playing else { continue }
+                // Restore the first track if the second starts rebuffering during the fade.
+                guard helper.timeControlStatus == .playing else { return self.cancelCrossfade() }
                 step += 1
                 let f = Float(step) / Float(steps)
                 // Equal-power curves keep the loudness steady through the middle.
@@ -486,7 +581,7 @@ final class AudioPlayer {
                 helper.volume = incoming * sin(f * .pi / 2)
             }
         }
-        crossfade = (helper, p.entryID, ramp)
+        crossfade = (helper, entry.id, ramp)
     }
 
     /// The old song ended and the main player moved to the next one: line it up with the helper
@@ -526,20 +621,19 @@ final class AudioPlayer {
 
     // MARK: Sound Check
 
-    /// Sets the volume for the current song from its loudness gain (Sound Check on), else full.
-    /// AVPlayer can only turn down, so loud songs are lowered and quiet ones play at full volume.
+    func refreshSoundCheck() {
+        cancelCrossfade()
+        applySoundCheck(smoothly: true)
+        if let item = loadedItem, item.status == .readyToPlay { scheduleCrossfade(for: item) }
+    }
+
+    /// Apply each song's own gain. Unanalyzed songs use a neutral gain instead of the previous song's.
     private func applySoundCheck(smoothly: Bool = false) {
         volumeRamp?.cancel(); volumeRamp = nil
-        guard MediaPreferences.shared.musicSoundCheck, let entry = current else { levelVolume = 1; player.volume = 1; return }
-        guard let target = soundCheckVolume(for: entry) else {
-            // Unknown yet: the last song's level (songs are usually turned down, so jumping to
-            // full would blast) until the gain arrives. Its level, not the player's volume: after
-            // a crossfade that is zero, and every song after would stay silent.
-            player.volume = levelVolume
-            fetchGain(for: entry)
-            return
-        }
-        levelVolume = target
+        guard MediaPreferences.shared.musicSoundCheck, let entry = current else { player.volume = 1; return }
+        let gain = gain(for: entry)
+        if gain == nil { fetchGain(for: entry) }
+        let target = Self.soundCheckVolume(gain: gain)
         guard smoothly, player.timeControlStatus == .playing, abs(player.volume - target) > 0.01 else { player.volume = target; return }
         let from = player.volume
         volumeRamp = Task { @MainActor [weak self] in
@@ -551,34 +645,64 @@ final class AudioPlayer {
         }
     }
 
-    private func soundCheckVolume(for entry: Entry) -> Float? {
-        (gains[Self.gainKey(entry)] ?? Self.gain(of: entry.track)).map { Float(min(1, pow(10, $0 / 20))) }
+    private func gain(for entry: Entry) -> Double? { gains[Self.gainKey(entry)] ?? Self.gain(of: entry.track) }
+
+    nonisolated static func soundCheckVolume(gain: Double?) -> Float {
+        // AVPlayer can only attenuate. Six dB of headroom gives quieter tracks room
+        // to come up relative to the rest of the queue without boosting the signal above unity.
+        let adjustment = gain.flatMap { $0.isFinite ? $0 : nil } ?? 0
+        return Float(pow(10, min(0, max(-48, adjustment - 6)) / 20))
     }
 
     /// Whether a song should wait for its gain before starting.
     private func needsGate(for entry: Entry?) -> Bool {
         guard let entry, MediaPreferences.shared.musicSoundCheck else { return false }
-        return soundCheckVolume(for: entry) == nil
+        return gain(for: entry) == nil && gainRequested.contains(Self.gainKey(entry))
     }
 
     /// Starts a freshly loaded song once its gain is known and its fade-in is attached (each
     /// waited on for at most a moment), so the first second isn't louder than the rest.
     private func startWhenReady(_ item: AVPlayerItem, fades: Task<Void, Never>? = nil) {
         startGate?.cancel()
+        isPlaying = true
         let entryID = current?.id
         let attached = Done(fades == nil)
         if let fades { Task { @MainActor in await fades.value; attached.value = true } }
         startGate = Task { @MainActor [weak self] in
             // The fade-in needs the file's header from the server, which a slow or stalled
             // connection can hold up indefinitely: past the deadline the song starts anyway.
-            let deadline = Date().addingTimeInterval(1.5)
-            while let self, !Task.isCancelled, !attached.value || self.needsGate(for: self.current), Date() < deadline {
+            let started = Date()
+            while let self, !Task.isCancelled {
+                let elapsed = Date().timeIntervalSince(started)
+                let waitingForFade = !attached.value && elapsed < 1.5
+                let waitingForGain = self.needsGate(for: self.current) && elapsed < 0.35
+                guard waitingForFade || waitingForGain else { break }
                 try? await Task.sleep(for: .milliseconds(50))
             }
             guard let self, !Task.isCancelled, self.loadedItem === item, self.current?.id == entryID else { return }
+            guard PlaybackFocus.owns(self.player) else { self.startGate = nil; self.isPlaying = false; return }
+            if let position = self.pendingItemPosition {
+                self.watchForStall()
+                while item.status == .unknown, !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                guard !Task.isCancelled, self.loadedItem === item, item.status == .readyToPlay else { return }
+                let completed = await item.seek(to: CMTime(seconds: position, preferredTimescale: 600))
+                guard !Task.isCancelled, self.loadedItem === item, self.player.currentItem === item,
+                      PlaybackFocus.owns(self.player) else { return }
+                guard completed else {
+                    if self.activeSource?.api != nil { self.recoverFromStall() }
+                    else { self.startGate = nil; self.isPlaying = false; self.errorMessage = "Couldn’t resume at the saved position." }
+                    return
+                }
+                self.pendingItemPosition = nil
+                self.currentTime = position
+            }
             self.startGate = nil
             self.applySoundCheck()
             self.player.play()
+            self.updateNowPlaying()
+            self.watchForStall()
         }
     }
 
@@ -589,78 +713,140 @@ final class AudioPlayer {
 
     /// Looks up a song's gain (the song's full details carry it), ahead of time for the next song.
     private func fetchGain(for entry: Entry) {
-        let key = Self.gainKey(entry), ratingKey = entry.track.ratingKey, entryID = entry.id
-        if let g = Self.gain(of: entry.track) { gains[key] = g; return }
-        guard MediaPreferences.shared.musicSoundCheck, !gainRequested.contains(key),
+        let key = Self.gainKey(entry), ratingKey = entry.track.ratingKey
+        guard MediaPreferences.shared.musicSoundCheck, gain(for: entry) == nil, !gainRequested.contains(key),
+              (absentGains[key] ?? .distantPast) < Date(),
               let api = ServerDirectory.shared.api(for: entry.serverID) else { return }
         gainRequested.insert(key)
         Task {
-            guard let full = try? await api.metadata(ratingKey) else {
-                gainRequested.remove(key)   // try again later (offline, server busy)
-                return
+            defer { gainRequested.remove(key) }
+            do {
+                let full = try await api.metadata(ratingKey, cachedFirst: true)
+                guard ServerDirectory.shared.authorizes(api) else { return }
+                guard let full, let gain = Self.gain(of: full) else {
+                    absentGains[key] = Date().addingTimeInterval(300)
+                    return
+                }
+                gains[key] = gain
+                if let current, Self.gainKey(current) == key, startGate == nil, crossfade == nil {
+                    applySoundCheck(smoothly: true)
+                }
+            } catch {
+                absentGains[key] = Date().addingTimeInterval(15)
             }
-            guard let g = Self.gain(of: full) else { return }
-            gains[key] = g
-            if current?.id == entryID, startGate == nil { applySoundCheck(smoothly: true) }
         }
     }
 
     nonisolated static func gain(of track: PlexMetadata) -> Double? {
-        track.media.first?.parts.first?.streams.first { $0.streamType == 2 }?.gain
+        let streams = track.media.flatMap(\.parts).flatMap(\.audioStreams)
+        return streams.compactMap(\.gain).first(where: \.isFinite)
+            ?? streams.compactMap(\.albumGain).first(where: \.isFinite)
     }
 
-    /// Tells the server a conversion is no longer needed, so it stops working on it.
-    private func endTranscode(_ t: (sessionID: String, serverID: String)?) {
-        guard let t, let api = ServerDirectory.shared.api(for: t.serverID) else { return }
-        Task { await api.stopTranscode(sessionID: t.sessionID) }
+    /// Stop a conversion on the endpoint that created it, even if the network has since changed.
+    private func endTranscode(_ source: Source?) {
+        guard let source, source.transcode, let api = source.api else { return }
+        Task { await api.stopTranscode(sessionID: source.sessionID) }
     }
 
-    /// The queued next song's conversion, when it's dropped before playing.
-    private func endPreparedTranscode() {
-        guard let p = prepared, p.transcode, let entry = queue.first(where: { $0.id == p.entryID }) else { return }
-        endTranscode((p.sessionID, entry.serverID))
+    private func replaceSource(_ source: Source?) {
+        let previous = activeSource
+        activeSource = source
+        if previous?.sessionID != source?.sessionID { endTranscode(previous) }
+    }
+
+    private func discardPreparedTrack() {
+        guard let track = prepared else { return }
+        prepared = nil
+        preparedObservation = nil
+        track.fades?.cancel()
+        player.remove(track.item)
+        endTranscode(track.source)
     }
 
     private func clearPlayerItems() {
-        endPreparedTranscode()
-        player.removeAllItems()
+        discardPreparedTrack()
+        statusObservation = nil
+        loadedItem?.cancelPendingSeeks()
+        loadedFades?.cancel(); loadedFades = nil
+        pendingItemPosition = nil
+        stalledItem = nil
         loadedItem = nil
-        prepared = nil
-        preparedObservation = nil
+        player.removeAllItems()
     }
 
     func skip(to newIndex: Int, startAt: Double = 0) {
         guard queue.indices.contains(newIndex) else { return }
+        wantsMusicPlayback = true
+        let replacingTrack = loadedItem != nil || pendingLoad != nil
         cancelCrossfade()
+        cancelStreamRetry()
+        pendingLoad?.cancel(); pendingLoad = nil
         startGate?.cancel(); startGate = nil
         stallWatch?.cancel(); stallWatch = nil
-        restartedStalled = false
+        stallRecoveryAttempts = 0
         if PlaybackSleepTimer.shared.endsWithItem(for: player) { PlaybackSleepTimer.shared.cancel() }
         PlaybackFocus.claim(player)
         if loadedItem != nil { report(state: "stopped") }
         statusObservation = nil
+        loadedItem?.cancelPendingSeeks()
         player.pause()
+
+        let entry = queue[newIndex]
+        let length = Double(entry.track.duration ?? 0) / 1000
+        // A long track (an audiobook part) picks up where it was left, like a video.
+        var start = startAt
+        if start == 0, length >= Self.resumableSeconds, let offset = entry.track.viewOffset,
+           Double(offset) / 1000 < length - 30 {
+            start = Double(offset) / 1000
+        }
+        if start == 0, let prepared, prepared.entry.id == entry.id, canUsePrepared(prepared),
+           player.items().contains(where: { $0 === prepared.item }) {
+            if player.currentItem !== prepared.item { player.advanceToNextItem() }
+            if player.currentItem === prepared.item {
+                adopt(prepared, at: newIndex)
+                if prepared.fades != nil || needsGate(for: entry) { startWhenReady(prepared.item, fades: prepared.fades) }
+                else { player.play() }
+                return
+            }
+        }
+
         clearPlayerItems()
-        isPlaying = false
+        replaceSource(nil)
         errorMessage = nil
         index = newIndex
-        duration = Double(queue[newIndex].track.duration ?? 0) / 1000
-        // A long track (an audiobook part) picks up where it was left, like a video.
-        var startAt = startAt
-        if startAt == 0, duration >= Self.resumableSeconds, let offset = queue[newIndex].track.viewOffset,
-           Double(offset) / 1000 < duration - 30 {
-            startAt = Double(offset) / 1000
-        }
-        currentTime = startAt
-        pendingStart = nil
+        duration = length
+        currentTime = start
+        pendingStart = start
         chapters = []
-        if duration >= Self.resumableSeconds { loadChapters(for: queue[newIndex]) }
         artwork = nil
         triedFallback = false
         restartedConversion = false
-        load(useTranscode: false, startAt: startAt)
-        loadArtwork()
+        isPlaying = true
+        if replacingTrack {
+            // Several remote presses can arrive together. Load only the final selected song
+            // when no prepared item can be reused.
+            pendingLoad = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(160))
+                guard !Task.isCancelled, let self, self.current?.id == entry.id else { return }
+                self.pendingLoad = nil
+                guard PlaybackFocus.owns(self.player) else { self.isPlaying = false; return }
+                self.loadSelectedTrack()
+            }
+        } else {
+            loadSelectedTrack()
+        }
+        updateNowPlaying()
         saveSession()
+    }
+
+    private func loadSelectedTrack() {
+        guard let entry = current else { return }
+        let start = pendingStart ?? 0
+        pendingStart = nil
+        load(useTranscode: false, startAt: start)
+        if duration >= Self.resumableSeconds { loadChapters(for: entry) }
+        loadArtwork()
     }
 
     /// The current song finished. If the next one was queued it is already
@@ -668,8 +854,11 @@ final class AudioPlayer {
     private func itemEnded() {
         report(state: "stopped")
         let next = repeatMode.nextIndex(current: index, count: queue.count, naturalEnd: true)
-        let advanced = prepared.flatMap { p in next.flatMap { queue.indices.contains($0) && queue[$0].id == p.entryID ? p : nil } }
+        let advanced = prepared.flatMap { p in
+            next.flatMap { queue.indices.contains($0) && queue[$0].id == p.entry.id && canUsePrepared(p) ? p : nil }
+        }
         if PlaybackSleepTimer.shared.consumeEnd(for: player) {
+            wantsMusicPlayback = false
             if let advanced, let next { adopt(advanced, at: next) }
             player.pause()
             isPlaying = false
@@ -681,8 +870,10 @@ final class AudioPlayer {
         } else if let next {
             skip(to: next)
         } else {
+            wantsMusicPlayback = false
             isPlaying = false
             clearPlayerItems()
+            replaceSource(nil)
             index = queue.count - 1
             currentTime = 0
             pendingStart = 0
@@ -691,26 +882,32 @@ final class AudioPlayer {
     }
 
     /// Makes the already-queued item the current song.
-    private func adopt(_ p: (entryID: UUID, item: AVPlayerItem, transcode: Bool, sessionID: String), at newIndex: Int) {
+    private func adopt(_ p: PreparedTrack, at newIndex: Int) {
+        loadedFades?.cancel()
+        loadedFades = p.fades
         loadedItem = p.item
         prepared = nil
         preparedObservation = nil
         preparedFailed = false
+        retriedPreload = false
+        pendingStart = nil
+        pendingItemPosition = nil
+        stalledItem = nil
         index = newIndex
-        usingTranscode = p.transcode
-        sessionID = p.sessionID
-        let previous = activeTranscode
-        activeTranscode = p.transcode ? (p.sessionID, queue[newIndex].serverID) : nil
-        if previous?.sessionID != activeTranscode?.sessionID { endTranscode(previous) }
+        replaceSource(p.source)
+        sessionID = p.source.sessionID
+        lastReport = .distantPast
         applySoundCheck()
         handOffCrossfade(to: queue[newIndex].id)
         scheduleCrossfade(for: p.item)
         triedFallback = false
         restartedConversion = false
-        restartedStalled = false
+        stallRecoveryAttempts = 0
         errorMessage = nil
         currentTime = 0
-        duration = Double(queue[newIndex].track.duration ?? 0) / 1000
+        duration = Double(p.entry.track.duration ?? 0) / 1000
+        chapters = []
+        if duration >= Self.resumableSeconds { loadChapters(for: p.entry) }
         artwork = nil
         observeStatus(p.item)
         // The player may already be waiting on this song (it moved on before we heard).
@@ -726,22 +923,41 @@ final class AudioPlayer {
     // MARK: Loading
 
     /// How a queue entry will be played: a downloaded file, the original file, or a conversion.
-    private struct Source { var url: URL; var transcode: Bool; var sessionID: String }
+    private struct Source {
+        let url: URL
+        let transcode: Bool
+        let sessionID: String
+        let api: PlexServerAPI?
+        let path: Int
+        let bitrate: Int
+    }
 
-    private func source(for entry: Entry, forceTranscode: Bool) -> Source? {
-        let track = entry.track
-        if !forceTranscode, let local = DownloadManager.shared.localFileURL(serverID: entry.serverID, ratingKey: track.ratingKey) {
-            return Source(url: local, transcode: false, sessionID: sessionID)
-        }
-        guard let api = ServerDirectory.shared.api(for: entry.serverID), MediaPreferences.shared.streamAllowed(.music) else { return nil }
-        let native = track.primaryMedia.map { PlaybackDecider.canPlayNatively(media: $0, kind: .track) } ?? false
-        if native && !forceTranscode && MediaPreferences.shared.musicBitrate == 0, let url = PlaybackDecider.directURL(api: api, item: track) {
-            return Source(url: url, transcode: false, sessionID: sessionID)
-        }
+    private var preferredStreamingBitrate: Int {
+        let preference = MediaPreferences.shared.musicBitrate
+        if let reducedQuality, reducedQuality.path == NetworkMonitor.shared.pathGeneration,
+           reducedQuality.preference == preference { return reducedQuality.bitrate }
+        return preference
+    }
+
+    private func source(for entry: Entry, forceTranscode: Bool, bitrate: Int? = nil) -> Source? {
+        let track = entry.track, network = NetworkMonitor.shared
+        let path = network.pathGeneration
         let sid = UUID().uuidString
-        return Source(url: PlaybackDecider.transcodeURL(api: api, item: track, quality: .original, sessionID: sid, isLocal: true,
-                                                        music: true, musicBitrate: MediaPreferences.shared.musicBitrate),
-                      transcode: true, sessionID: sid)
+        if !forceTranscode, let local = DownloadManager.shared.localFileURL(serverID: entry.serverID, ratingKey: track.ratingKey) {
+            return Source(url: local, transcode: false, sessionID: sid, api: nil, path: path, bitrate: 0)
+        }
+        guard network.isConnected, MediaPreferences.shared.streamAllowed(.music),
+              let api = ServerDirectory.shared.api(for: entry.serverID) else { return nil }
+        let quality = bitrate ?? preferredStreamingBitrate
+        let native = track.primaryMedia.map { PlaybackDecider.canPlayNatively(media: $0, kind: .track) } ?? false
+        if native && !forceTranscode && quality == 0, let url = PlaybackDecider.directURL(api: api, item: track) {
+            return Source(url: url, transcode: false, sessionID: sid, api: api, path: path, bitrate: 0)
+        }
+        let connection = ServerDirectory.shared.server(id: entry.serverID)?.connections.first { $0.uri == api.baseURL.absoluteString }
+        let local = connection?.local ?? network.usesWiFi
+        let url = PlaybackDecider.transcodeURL(api: api, item: track, quality: .original, sessionID: sid, isLocal: local,
+                                               music: true, musicBitrate: quality, isCellular: network.usesCellular && !network.usesWiFi)
+        return Source(url: url, transcode: true, sessionID: sid, api: api, path: path, bitrate: quality)
     }
 
     private func makeItem(_ source: Source, forwardBuffer: Double = 20) -> (item: AVPlayerItem, fades: Task<Void, Never>?) {
@@ -751,43 +967,59 @@ final class AudioPlayer {
         return (item, fades)
     }
 
-    private func load(useTranscode: Bool, startAt: Double = 0) {
+    private func load(useTranscode: Bool, startAt: Double = 0, bitrate: Int? = nil) {
         guard let entry = current else { return }
-        guard let src = source(for: entry, forceTranscode: useTranscode) else {
+        guard let src = source(for: entry, forceTranscode: useTranscode, bitrate: bitrate) else {
+            if !NetworkMonitor.shared.isConnected, ServerDirectory.shared.server(id: entry.serverID) != nil {
+                beginStreamRetry(position: startAt, transcode: useTranscode, bitrate: bitrate ?? preferredStreamingBitrate)
+                return
+            }
+            player.pause()
+            clearPlayerItems()
+            replaceSource(nil)
+            pendingStart = startAt
+            wantsMusicPlayback = false
+            isPlaying = false
             errorMessage = DownloadManager.shared.localFileURL(serverID: entry.serverID, ratingKey: entry.track.ratingKey) == nil
                 && !MediaPreferences.shared.streamAllowed(.music) && NetworkMonitor.shared.isConnected
                 ? "Music streaming over cellular is disabled in Playback Preferences." : "This track isn't available offline."
             updateNowPlaying()
             return
         }
-        usingTranscode = src.transcode
+        replaceSource(src)
         sessionID = src.sessionID
-        let previous = activeTranscode
-        activeTranscode = src.transcode ? (src.sessionID, entry.serverID) : nil
-        if previous?.sessionID != activeTranscode?.sessionID { endTranscode(previous) }
+        lastReport = .distantPast
         applySoundCheck()
         try? AVAudioSession.sharedInstance().setActive(true)
         let (item, fades) = makeItem(src)
-        observeStatus(item, startAt: startAt)
+        startGate?.cancel(); startGate = nil
+        player.pause()
         clearPlayerItems()
         loadedItem = item
+        loadedFades = fades
+        pendingItemPosition = startAt > 0.25 ? startAt : nil
+        currentTime = startAt
         preparedFailed = false
+        retriedPreload = false
         player.insert(item, after: nil)
+        observeStatus(item)
         // Play straight away when nothing needs waiting for; otherwise once the gain and
         // fade-in are in place (AVPlayer is still buffering then anyway).
-        if fades == nil && !needsGate(for: entry) { player.play() } else { startWhenReady(item, fades: fades) }
+        if fades == nil && pendingItemPosition == nil && !needsGate(for: entry) { player.play() }
+        else { startWhenReady(item, fades: fades) }
         updateNowPlaying()
         prepareNext()
         stallWatch?.cancel(); stallWatch = nil
         watchForStall()
     }
 
-    /// While the player waits on the current song, checks back after `stallSeconds`: if it
-    /// still hasn't moved, the stream is stuck (most often at the very start of a song, when
-    /// the queued request or conversion went stale), and the song is reloaded from that spot.
+    private var isWaitingOnItem: Bool {
+        (player.timeControlStatus == .waitingToPlayAtSpecifiedRate && player.reasonForWaitingToPlay != .noItemToPlay)
+            || stalledItem != nil || (startGate != nil && pendingItemPosition != nil)
+    }
+
     private func watchForStall() {
-        guard player.timeControlStatus == .waitingToPlayAtSpecifiedRate, player.reasonForWaitingToPlay != .noItemToPlay,
-              let item = loadedItem, player.currentItem === item else {
+        guard wantsMusicPlayback, isWaitingOnItem, let item = loadedItem, player.currentItem === item else {
             stallWatch?.cancel(); stallWatch = nil
             return
         }
@@ -797,92 +1029,273 @@ final class AudioPlayer {
             try? await Task.sleep(for: .seconds(Self.stallSeconds))
             guard !Task.isCancelled, let self else { return }
             self.stallWatch = nil
-            guard self.loadedItem === item, self.player.currentItem === item,
-                  self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
-                  Self.isStuck(from: from, now: self.player.currentTime().seconds) else { return }
-            self.recoverFromStall()
+            guard self.wantsMusicPlayback, self.loadedItem === item, self.player.currentItem === item,
+                  PlaybackFocus.owns(self.player), self.isWaitingOnItem else { return }
+            if Self.isStuck(from: from, now: self.player.currentTime().seconds) {
+                self.recoverFromStall()
+            } else {
+                self.watchForStall()
+            }
         }
     }
 
     nonisolated static let stalledMessage = "This song stopped loading. Check the connection to your server, or skip to another song."
+    private static let waitingForNetwork = "Waiting for a network connection to resume music."
 
-    /// The playhead hasn't moved meaningfully while waiting.
     nonisolated static func isStuck(from: Double, now: Double) -> Bool {
         guard from.isFinite, now.isFinite else { return true }
         return now < from + 0.5
     }
 
-    private func recoverFromStall() {
-        cancelCrossfade()
-        if !restartedStalled {
-            restartedStalled = true
-            // A fresh request (and a new conversion when converting), like a failed song gets.
-            load(useTranscode: usingTranscode, startAt: currentTime)
-            return
-        }
-        // Stuck again: say so rather than sit silent. Skipping still works, and the player
-        // carries on by itself if the stream comes back.
-        errorMessage = Self.stalledMessage
-        updateNowPlaying()
+    nonisolated static func retryBitrate(_ bitrate: Int, onLimitedNetwork: Bool) -> Int {
+        guard onLimitedNetwork else { return bitrate }
+        return bitrate == 0 ? 128 : min(bitrate, 128)
     }
 
-    /// `startAt`: resume point (restored session, transcode fallback), applied once the item is ready.
-    private func observeStatus(_ item: AVPlayerItem, startAt: Double = 0) {
-        var pendingSeek = startAt > 1 ? startAt : nil
+    nonisolated static func recoveryBitrate(_ bitrate: Int, attempt: Int) -> Int {
+        let reduced = retryBitrate(bitrate, onLimitedNetwork: true)
+        return attempt <= 1 ? reduced : min(reduced, 64)
+    }
+
+    private var resumePosition: Double {
+        if let pendingItemPosition { return pendingItemPosition }
+        guard let item = loadedItem, player.currentItem === item else { return currentTime }
+        let seconds = item.currentTime().seconds
+        return seconds.isFinite && seconds >= 0 ? seconds : currentTime
+    }
+
+    private func recoverFromStall() {
+        let position = resumePosition
+        guard let source = activeSource, source.api != nil else {
+            stopAt(position, message: Self.stalledMessage)
+            return
+        }
+        guard stallRecoveryAttempts < 3 || !NetworkMonitor.shared.isConnected else {
+            stopAt(position, message: Self.stalledMessage)
+            return
+        }
+        stallRecoveryAttempts += 1
+        let network = NetworkMonitor.shared
+        let lower = Self.recoveryBitrate(source.bitrate, attempt: stallRecoveryAttempts)
+        if lower != source.bitrate {
+            reducedQuality = (network.pathGeneration, MediaPreferences.shared.musicBitrate, lower)
+        }
+        beginStreamRetry(position: position, transcode: source.transcode || lower > 0, bitrate: lower)
+    }
+
+    private func cancelStreamRetry() {
+        retryTask?.cancel()
+        retryTask = nil
+        streamRetry = nil
+    }
+
+    private func parkPlayer(at position: Double) {
+        cancelCrossfade()
+        startGate?.cancel(); startGate = nil
+        stallWatch?.cancel(); stallWatch = nil
+        player.pause()
+        clearPlayerItems()
+        replaceSource(nil)
+        pendingStart = position
+        currentTime = position
+    }
+
+    private func stopAt(_ position: Double, message: String) {
+        wantsMusicPlayback = false
+        cancelStreamRetry()
+        parkPlayer(at: position)
+        isPlaying = false
+        errorMessage = message
+        updateNowPlaying()
+        saveSession()
+    }
+
+    private func beginStreamRetry(position: Double, transcode: Bool, bitrate: Int) {
+        guard let entry = current else { return }
+        cancelStreamRetry()
+        parkPlayer(at: position)
+        streamRetry = StreamRetry(entryID: entry.id, position: position, transcode: transcode, bitrate: bitrate)
+        isPlaying = true
+        retryWhenConnected()
+        updateNowPlaying()
+        saveSession()
+    }
+
+    private func retryWhenConnected() {
+        guard wantsMusicPlayback, retryTask == nil, let request = streamRetry, let entry = current,
+              entry.id == request.entryID, PlaybackFocus.owns(player) else { return }
+        let network = NetworkMonitor.shared
+        guard network.isConnected else { errorMessage = Self.waitingForNetwork; return }
+        guard MediaPreferences.shared.streamAllowed(.music) else {
+            stopAt(request.position, message: "Music streaming over cellular is disabled in Playback Preferences.")
+            return
+        }
+        guard let server = ServerDirectory.shared.server(id: entry.serverID) else {
+            stopAt(request.position, message: Self.stalledMessage)
+            return
+        }
+        let path = network.pathGeneration
+        errorMessage = nil
+        retryTask = Task { @MainActor [weak self] in
+            var endpoint: String?
+            for delay in [0, 2, 5] {
+                if delay > 0 {
+                    do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                }
+                guard !Task.isCancelled, path == network.pathGeneration else { return }
+                endpoint = try? await ConnectionResolver.resolve(server)
+                if endpoint != nil { break }
+                guard !Task.isCancelled else { return }
+                self?.errorMessage = "Reconnecting to your music server…"
+            }
+            guard !Task.isCancelled, let self, let retry = self.streamRetry, retry.entryID == entry.id,
+                  self.current?.id == entry.id, path == network.pathGeneration else { return }
+            self.retryTask = nil
+            guard PlaybackFocus.owns(self.player) else {
+                self.cancelStreamRetry()
+                self.isPlaying = false
+                return
+            }
+            guard endpoint != nil, ServerDirectory.shared.server(id: server.id)?.accessToken == server.accessToken else {
+                self.stopAt(retry.position, message: "Couldn’t reach your music server on this connection.")
+                return
+            }
+            self.streamRetry = nil
+            self.pendingStart = nil
+            self.load(useTranscode: retry.transcode, startAt: retry.position, bitrate: retry.bitrate)
+            self.loadArtwork()
+        }
+    }
+
+    func enforceCellularPreference() {
+        guard activeSource?.api != nil || streamRetry != nil,
+              NetworkMonitor.shared.isConnected, !MediaPreferences.shared.streamAllowed(.music) else { return }
+        stopAt(resumePosition, message: "Music streaming over cellular is disabled in Playback Preferences.")
+    }
+
+    private func networkChanged() {
+        let network = NetworkMonitor.shared
+        if let prepared, prepared.source.api != nil, prepared.item !== player.currentItem {
+            discardPreparedTrack()
+            preparedFailed = false
+            retriedPreload = false
+        }
+        if streamRetry != nil {
+            retryTask?.cancel(); retryTask = nil
+            if PlaybackFocus.owns(player) { retryWhenConnected() }
+            else { cancelStreamRetry(); isPlaying = false }
+            return
+        }
+        guard let source = activeSource, source.api != nil, let entry = current,
+              wantsMusicPlayback, PlaybackFocus.owns(player) else { return }
+        if network.isConnected && !MediaPreferences.shared.streamAllowed(.music) {
+            enforceCellularPreference()
+        } else if isWaitingOnItem {
+            stallRecoveryAttempts = 0
+            beginStreamRetry(position: resumePosition, transcode: source.transcode, bitrate: MediaPreferences.shared.musicBitrate)
+        } else if network.isConnected, let server = ServerDirectory.shared.server(id: entry.serverID) {
+            // Buffered audio can keep playing while the next endpoint is checked.
+            let path = network.pathGeneration
+            let item = loadedItem
+            Task {
+                guard (try? await ConnectionResolver.resolve(server)) != nil,
+                      path == network.pathGeneration, self.loadedItem === item else { return }
+                self.prepareNext()
+            }
+        }
+    }
+
+    nonisolated static func isNetworkFailure(_ error: Error?) -> Bool {
+        var candidate = error as NSError?
+        for _ in 0..<5 {
+            guard let current = candidate else { return false }
+            if LibraryCache.isConnectivityError(current) { return true }
+            candidate = current.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
+    }
+
+    private func observeStatus(_ item: AVPlayerItem) {
         statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             let status = item.status
             Task { @MainActor in
                 guard let self, self.loadedItem === item else { return }
-                if status == .readyToPlay, let seconds = pendingSeek {
-                    pendingSeek = nil
-                    await item.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
-                    self.currentTime = seconds
-                    self.updateNowPlaying()
-                }
                 if status == .readyToPlay { self.scheduleCrossfade(for: item) }
-                if status == .failed, PlaybackFocus.owns(self.player) { self.handleItemFailure(item) }
+                if status == .failed, self.wantsMusicPlayback, PlaybackFocus.owns(self.player) { self.handleItemFailure(item) }
             }
         }
     }
 
     private func handleItemFailure(_ item: AVPlayerItem) {
+        if let source = activeSource, source.api != nil,
+           !NetworkMonitor.shared.isConnected || source.path != NetworkMonitor.shared.pathGeneration || Self.isNetworkFailure(item.error) {
+            recoverFromStall()
+            return
+        }
         // Resuming a song paused for a long while: the server ended its conversion. Start a new
         // one where it was, once, instead of skipping to the next song with an error.
         if usingTranscode && !restartedConversion {
             restartedConversion = true
-            load(useTranscode: true, startAt: currentTime)
+            load(useTranscode: true, startAt: resumePosition, bitrate: activeSource?.bitrate)
             return
         }
         if !usingTranscode && !triedFallback {
             triedFallback = true
-            load(useTranscode: true, startAt: currentTime)
+            load(useTranscode: true, startAt: resumePosition)
         } else {
             errorMessage = item.error?.localizedDescription ?? "Couldn't play this track."
-            if hasNext { skip(to: index + 1) }
+            if activeSource?.api == nil, index + 1 < queue.count {
+                skip(to: index + 1)
+            } else {
+                stopAt(resumePosition, message: errorMessage ?? "Couldn’t play this track.")
+            }
         }
     }
 
-    /// Buffers the song that plays next and queues it behind the current one,
-    /// so the change is gapless. Re-run whenever the queue or repeat mode changes.
+    private func canUsePrepared(_ prepared: PreparedTrack) -> Bool {
+        guard prepared.item.status != .failed else { return false }
+        guard prepared.source.api != nil else { return true }
+        return prepared.source.path == NetworkMonitor.shared.pathGeneration && NetworkMonitor.shared.isConnected
+            && MediaPreferences.shared.streamAllowed(.music)
+    }
+
+    private func hasBuffer(in item: AVPlayerItem, seconds: Double) -> Bool {
+        let remaining = duration - currentTime
+        let required = remaining > 0 ? min(seconds, remaining) : seconds
+        return item.loadedTimeRanges.contains { range in
+            let timeRange = range.timeRangeValue
+            return timeRange.start.seconds <= currentTime && timeRange.end.seconds - currentTime >= required - 0.2
+        }
+    }
+
+    /// Queue one upcoming item once the current song is playing. Keep it across queue
+    /// edits that don't change what's next, and reuse it for both Next and natural transitions.
     private func prepareNext() {
-        if let p = prepared { endPreparedTranscode(); player.remove(p.item); prepared = nil; preparedObservation = nil }
-        guard let current = loadedItem, player.items().contains(where: { $0 === current }),
-              !PlaybackSleepTimer.shared.endsWithItem(for: player),
+        guard let current = loadedItem, player.currentItem === current else { return }
+        guard !PlaybackSleepTimer.shared.endsWithItem(for: player),
               let next = repeatMode.nextIndex(current: index, count: queue.count, naturalEnd: true),
-              next != index, let src = source(for: queue[next], forceTranscode: false) else { return }
-        // A minute buffered ahead, so the change is instant even on a patchy connection.
-        let item = makeItem(src, forwardBuffer: 60).item
-        let entryID = queue[next].id
-        prefetchAhead(from: next)
-        prepared = (entryID, item, src.transcode, src.sessionID)
+              next != index else { discardPreparedTrack(); return }
+        let entry = queue[next]
+        if let prepared, prepared.entry.id == entry.id, canUsePrepared(prepared) { return }
+        discardPreparedTrack()
+        guard !preparedFailed, player.timeControlStatus == .playing,
+              let source = source(for: entry, forceTranscode: false) else { return }
+        let network = NetworkMonitor.shared
+        let limited = network.isConstrained || network.isExpensive || network.usesCellular || stallRecoveryAttempts > 0
+        if source.api != nil, limited, !hasBuffer(in: current, seconds: 12) { return }
+        let buffer: Double = limited ? 8 : 30
+        let (item, fades) = makeItem(source, forwardBuffer: buffer)
+        guard player.canInsert(item, after: current) else { fades?.cancel(); return }
+        prepared = PreparedTrack(entry: entry, item: item, source: source, fades: fades)
         player.insert(item, after: current)
-        // A queued song that fails is dropped, so the end of the current one falls back to a normal load.
-        preparedObservation = item.observe(\.status) { [weak self] item, _ in
+        prefetchAhead(from: next)
+        preparedObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             guard item.status == .failed else { return }
             Task { @MainActor in
-                guard let self, let p = self.prepared, p.item === item else { return }
-                self.player.remove(item)
-                self.prepared = nil
+                guard let self, self.prepared?.item === item else { return }
+                // Once AVQueuePlayer advances, the current item's observer handles its failure.
+                guard self.player.currentItem !== item else { return }
+                self.discardPreparedTrack()
                 self.preparedFailed = true
             }
         }
@@ -891,8 +1304,12 @@ final class AudioPlayer {
     /// Gains (Sound Check) and artwork for the next few songs, so a change or a skip
     /// starts at the right volume with its picture already there.
     private func prefetchAhead(from start: Int) {
-        let upcoming = (0..<3).map { start + $0 }.filter { queue.indices.contains($0) }
+        let network = NetworkMonitor.shared
+        guard network.isConnected, MediaPreferences.shared.streamAllowed(.music) else { return }
+        let limited = network.isExpensive || network.isConstrained || network.usesCellular
+        let upcoming = (0..<(limited ? 1 : 3)).map { start + $0 }.filter { queue.indices.contains($0) }
         for i in upcoming { fetchGain(for: queue[i]) }
+        guard !limited else { return }
         if index > 0, queue.indices.contains(index - 1) { fetchGain(for: queue[index - 1]) }
         guard let i = upcoming.first, let api = ServerDirectory.shared.api(for: queue[i].serverID),
               DownloadManager.shared.record(serverID: queue[i].serverID, ratingKey: queue[i].track.ratingKey) == nil,
@@ -926,11 +1343,24 @@ final class AudioPlayer {
         // only trust timing from the song this player considers current.
         guard loadedItem != nil, player.currentItem === loadedItem else { return }
         let s = t.seconds
-        if s.isFinite { currentTime = s }
+        if s.isFinite, pendingItemPosition == nil {
+            if s > currentTime + 0.2, stalledItem != nil {
+                stalledItem = nil
+                watchForStall()
+            }
+            currentTime = s
+        }
         if let d = loadedItem?.duration.seconds, d.isFinite, d > 0 { duration = d }
         // The queued song failed earlier (often a conversion that sat idle too long): queue it
         // again shortly before the end so the change is still seamless.
-        if preparedFailed, prepared == nil, isPlaying, duration - currentTime < 45 { preparedFailed = false; prepareNext() }
+        if preparedFailed, !retriedPreload, prepared == nil, isPlaying, duration - currentTime < 45 {
+            preparedFailed = false
+            retriedPreload = true
+            prepareNext()
+        }
+        // Retry once adequate buffer becomes available. Keep a failed next item subject
+        // to the near-end retry above.
+        if prepared == nil, !preparedFailed, isPlaying, Int(currentTime) % 5 == 0 { prepareNext() }
         if isPlaying, Date().timeIntervalSince(lastReport) > 10 { report() }
         if isPlaying, Date().timeIntervalSince(lastSave) > 15 { saveSession() }
     }
@@ -1078,8 +1508,8 @@ enum SongFades {
         return Task { @MainActor in
             // Streams converted to HLS expose no audio tracks; they simply play without fades.
             guard let tracks = try? await asset.loadTracks(withMediaType: .audio), let track = tracks.first,
-                  let duration = try? await asset.load(.duration), duration.seconds.isFinite,
-                  duration.seconds > Double(seconds) * 3 else { return }
+                  let duration = try? await asset.load(.duration), !Task.isCancelled,
+                  duration.seconds.isFinite, duration.seconds > Double(seconds) * 3 else { return }
             let fade = CMTime(seconds: Double(seconds), preferredTimescale: 600)
             let params = AVMutableAudioMixInputParameters(track: track)
             params.setVolumeRamp(fromStartVolume: 0, toEndVolume: 1, timeRange: CMTimeRange(start: .zero, duration: fade))

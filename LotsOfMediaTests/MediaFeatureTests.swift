@@ -123,15 +123,97 @@ final class MediaFeatureTests: XCTestCase {
         timer.cancel()
         XCTAssertFalse(timer.isSet(for: video))
     }
+    func testConfirmedTrackChoiceUpdatesOnlyTheSelectedPlaybackVersion() throws {
+        var video = try item([
+            "ratingKey": "1", "type": "movie", "title": "Movie",
+            "Media": [
+                ["id": 100, "Part": [["id": 1, "Stream": [["id": 10, "streamType": 2, "selected": true]]]]],
+                ["id": 200, "Part": [["id": 2, "Stream": [
+                    ["id": 20, "streamType": 2, "selected": true],
+                    ["id": 21, "streamType": 2],
+                    ["id": 30, "streamType": 3, "selected": true]
+                ]]]]
+            ]
+        ])
+        video.playbackMediaID = 200
+        let selected = LanguagePreference.applying(.init(audioStreamID: 21, subtitleStreamID: 0), to: video)
+        XCTAssertEqual(selected.primaryPart?.selectedAudio?.id, 21)
+        XCTAssertNil(selected.primaryPart?.selectedSubtitle)
+        XCTAssertEqual(selected.media[0], video.media[0])
+        XCTAssertEqual(video.primaryPart?.selectedAudio?.id, 20)
+        XCTAssertEqual(video.primaryPart?.selectedSubtitle?.id, 30)
+    }
+
+    func testLowVideoPresetDoesNotChangeOriginalAudioOrLANRouting() throws {
+        let video = try item(["ratingKey": "1", "type": "movie", "title": "Movie"])
+        let api = PlexServerAPI(baseURL: URL(string: "https://example.com")!, token: nil, serverID: "s")
+        func parameters(_ quality: StreamingQuality) -> [String: String] {
+            let url = PlaybackDecider.transcodeURL(api: api, item: video, quality: quality, sessionID: "test", isLocal: true)
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            return Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") })
+        }
+        XCTAssertEqual(parameters(.original)["directStreamAudio"], "1")
+        XCTAssertNil(parameters(.original)["audioBitrate"])
+        XCTAssertEqual(parameters(.q1)["directStreamAudio"], "1")
+        XCTAssertEqual(parameters(.q015)["directStreamAudio"], "0")
+        XCTAssertEqual(parameters(.q015)["audioBitrate"], "64")
+        XCTAssertEqual(parameters(.q015)["maxVideoBitrate"], "150")
+        XCTAssertEqual(parameters(.q015)["location"], "lan")
+    }
+
     func testMusicBitrateForcesAudioTranscode() throws {
         let song = try item(["ratingKey": "4", "type": "track", "title": "Song"])
         let api = PlexServerAPI(baseURL: URL(string: "https://example.com")!, token: nil, serverID: "s")
-        let url = PlaybackDecider.transcodeURL(api: api, item: song, quality: .original, sessionID: "test", isLocal: false, music: true, musicBitrate: 128)
+        let url = PlaybackDecider.transcodeURL(api: api, item: song, quality: .original, sessionID: "test",
+                                                isLocal: false, music: true, musicBitrate: 128, isCellular: true)
         let query = Dictionary(uniqueKeysWithValues: URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!.map { ($0.name, $0.value ?? "") })
         XCTAssertEqual(query["audioBitrate"], "128")
+        XCTAssertEqual(query["musicBitrate"], "128")
+        XCTAssertEqual(query["location"], "cellular")
         XCTAssertEqual(query["directStreamAudio"], "0")
         XCTAssertEqual(query["directStream"], "0")
         XCTAssertEqual(url.path, "/music/:/transcode/universal/start.m3u8")
+    }
+
+    func testMusicRecoveryLowersTheBitrateOnlyOnLimitedNetworks() {
+        XCTAssertEqual(AudioPlayer.retryBitrate(0, onLimitedNetwork: false), 0)
+        XCTAssertEqual(AudioPlayer.retryBitrate(320, onLimitedNetwork: false), 320)
+        XCTAssertEqual(AudioPlayer.retryBitrate(0, onLimitedNetwork: true), 128)
+        XCTAssertEqual(AudioPlayer.retryBitrate(320, onLimitedNetwork: true), 128)
+        XCTAssertEqual(AudioPlayer.retryBitrate(96, onLimitedNetwork: true), 96)
+    }
+
+    func testLiveStartupAcceptsMediaAndMasterPlaylists() {
+        XCTAssertEqual(PlexServerAPI.livePlaylistState("#EXTM3U\r\n#EXT-X-TARGETDURATION:2\r\n#EXTINF:2,\r\nsegment.ts\r\n"), .ready)
+        XCTAssertEqual(PlexServerAPI.livePlaylistState("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=214000\nmedia.m3u8"), .variant("media.m3u8"))
+        XCTAssertEqual(PlexServerAPI.livePlaylistState("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n"), .waiting)
+        XCTAssertEqual(PlexServerAPI.livePlaylistState("#EXTM3U\n#EXT-X-TARGETDURATION:2\n"), .waiting)
+        XCTAssertEqual(PlexServerAPI.livePlaylistState("<html>Not ready</html>"), .invalid)
+    }
+
+    func testSlowConnectionVideoPresetsStepDownWithoutExceedingTheCap() {
+        XCTAssertEqual(StreamingQuality.limited(.original, to: .q1), .q1)
+        XCTAssertEqual(StreamingQuality.limited(.q025, to: .q1), .q025)
+        XCTAssertEqual(StreamingQuality.q1.lowerForStall, .q05)
+        XCTAssertEqual(StreamingQuality.q05.lowerForStall, .q025)
+        XCTAssertEqual(StreamingQuality.q025.lowerForStall, .q015)
+        XCTAssertEqual(StreamingQuality.q015.lowerForStall, .q015)
+        XCTAssertEqual(StreamingQuality.q015.lowVideoAudioBitrate, 64)
+    }
+
+    func testRepeatedMusicStallsLowerTheCapEvenOnUnmeteredConnections() {
+        XCTAssertEqual(AudioPlayer.recoveryBitrate(0, attempt: 1), 128)
+        XCTAssertEqual(AudioPlayer.recoveryBitrate(128, attempt: 2), 64)
+        XCTAssertEqual(AudioPlayer.recoveryBitrate(48, attempt: 2), 48)
+    }
+
+    func testNetworkFailuresCanBeWrappedInPlayerErrors() {
+        let error = NSError(domain: "AVFoundationErrorDomain", code: -11800,
+                            userInfo: [NSUnderlyingErrorKey: URLError(.networkConnectionLost)])
+        XCTAssertTrue(AudioPlayer.isNetworkFailure(error))
+        XCTAssertTrue(AudioPlayer.isNetworkFailure(URLError(.timedOut)))
+        XCTAssertFalse(AudioPlayer.isNetworkFailure(URLError(.unsupportedURL)))
+        XCTAssertFalse(AudioPlayer.isNetworkFailure(nil))
     }
 }
 

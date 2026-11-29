@@ -15,6 +15,7 @@ struct TVSettingsView: View {
     @State private var stereoOnly = TVAudioOutput.stereoOnly
     @State private var askWhoIsWatching = TVProfilePicker.isEnabled
     @State private var videoQuality = TVVideoQuality.fixed
+    @State private var showWeatherSettings = false
 
     private var displayName: String {
         session.jellyfinUser ?? session.currentHomeUser?.title ?? session.user?.title ?? session.user?.username ?? "Plex user"
@@ -28,6 +29,7 @@ struct TVSettingsView: View {
                 VStack(alignment: .leading, spacing: 48) {
                     if session.canSwitchUsers { profiles }
                     playback
+                    home
                     servers
                     about
                     if session.token != nil {
@@ -53,9 +55,28 @@ struct TVSettingsView: View {
                 userToSwitch = nil
             } cancel: { userToSwitch = nil }
         }
+        .fullScreenCover(isPresented: $showWeatherSettings) { TVWeatherSettingsView() }
         .alert("Sign out of Plex?", isPresented: $confirmSignOut) {
             Button("Sign Out", role: .destructive) { session.signOut() }
             Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private var home: some View {
+        let hasPins = session.status == .connected && session.homePinScope != nil
+        return TVSettingsGroup("Home", footer: hasPins ? String(localized: "Press and hold a library or channel to pin it. Playlists have a Pin to Home button.") : nil) {
+            Button { showWeatherSettings = true } label: {
+                TVSettingsRow(icon: "cloud.sun", tint: TVTheme.accent, title: "Menu Weather") {
+                    Text(session.weather.place?.name ?? String(localized: "Off")).font(.headline)
+                }
+            }
+            if hasPins {
+                Button { session.togglePinnedTopShelf() } label: {
+                    TVSettingsRow(icon: "pin", tint: TVTheme.accent, title: "Show Pins in Top Shelf") {
+                        Text(session.showsPinsInTopShelf ? "On" : "Off").font(.headline)
+                    }
+                }
+            }
         }
     }
 
@@ -87,7 +108,7 @@ struct TVSettingsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("LotsOfMedia \(PlexClient.version)")
                 Text("© 2026 John Walter. All rights reserved.")
-                Text("Plex is a trademark of Plex, Inc. LotsOfMedia is not affiliated with Plex.")
+                Text("Plex is a trademark of Plex, Inc. LotsOfMedia is independently developed and has no affiliation with or endorsement from Plex, Inc. or the Jellyfin Project.")
             }
             .font(.caption2).foregroundStyle(.tertiary)
         }

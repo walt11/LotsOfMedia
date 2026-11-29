@@ -13,7 +13,7 @@ enum TVVideoQuality {
     }
 
     /// Plex relays are capped at a few megabits per second.
-    static let relayQuality: StreamingQuality = .q2
+    static let relayQuality: StreamingQuality = .q1
 
     static func current(isRelay: Bool) -> StreamingQuality { fixed ?? (isRelay ? relayQuality : .original) }
 

@@ -162,7 +162,7 @@ final class MediaPreferences {
     }
     /// Sound Check: songs play at a consistent volume using the server's loudness analysis.
     var musicSoundCheck: Bool {
-        get { _ = revision; return defaults.bool(forKey: "playback.music.soundCheck") }
+        get { _ = revision; return defaults.object(forKey: "playback.music.soundCheck") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "playback.music.soundCheck"); revision += 1 }
     }
     var videoQuality: StreamingQuality {
@@ -223,7 +223,10 @@ final class PlaybackSleepTimer {
         task = Task { [weak self, weak player] in
             do { try await Task.sleep(for: .seconds(Double(minutes) * 60)) } catch { return }
             guard let self, let player, self.player === player else { return }
-            player.pause(); self.cancel()
+            let music = AudioPlayer.shared
+            if music.playbackPlayer === player { music.pause() }
+            else { player.pause() }
+            self.cancel()
         }
     }
     func endsWithItem(for player: AVPlayer) -> Bool { self.player === player && atEnd }

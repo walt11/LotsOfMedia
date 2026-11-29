@@ -1101,6 +1101,11 @@ extension JellyfinBridge {
         } else {
             q.append(.init(name: "MaxStreamingBitrate", value: "200000000"))
         }
+        if let audio = quality.lowVideoAudioBitrate {
+            q.removeAll { ["AudioCodec", "TranscodingMaxAudioChannels"].contains($0.name) }
+            q += [.init(name: "AudioCodec", value: "aac"), .init(name: "AudioBitrate", value: "\(audio * 1000)"),
+                  .init(name: "TranscodingMaxAudioChannels", value: "2")]
+        }
         return api.url("/Videos/\(item.ratingKey)/master.m3u8", query: q, includeToken: true)
     }
 }

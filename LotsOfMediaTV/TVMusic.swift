@@ -55,7 +55,13 @@ final class TVMusicPlayer {
     @ObservationIgnored private var transcoding = false
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
     /// The song's conversion was already restarted once (the server ends one left paused).
-    @ObservationIgnored private var restartedConversion = false
+    @ObservationIgnored private let stallWatch = PlaybackStallWatch()
+    @ObservationIgnored private var recoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var streamAPI: PlexServerAPI?
+    @ObservationIgnored private var recoveryAttempts = 0
+    @ObservationIgnored private var musicBitrate = 0
+    @ObservationIgnored private var qualityPath: Int?
+    private(set) var playbackMessage: String?
 
     private init() {
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 1, preferredTimescale: 1), queue: .main) { [weak self] _ in
@@ -124,24 +130,38 @@ final class TVMusicPlayer {
         TVLiveNow.shared.stop()
         reclaim()
         self.session = session
+        qualityPath = nil
+        streamAPI = session.api
         queue = playable
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         load(min(max(0, start), playable.count - 1))
     }
 
     func toggle() { isPlaying ? pause() : resume() }
-    func pause() { player.pause(); isPlaying = false; report("paused"); updateNowPlaying(); saveQueue() }
+    func pause() {
+        recoveryTask?.cancel(); recoveryTask = nil
+        stallWatch.cancel()
+        playbackMessage = nil
+        player.pause()
+        isPlaying = false
+        report("paused")
+        updateNowPlaying()
+        saveQueue()
+    }
     func resume() {
         guard current != nil else { return }
         reclaim()
         // A restored queue loads its song on the first press of play.
-        if loadedItem == nil || player.currentItem == nil {
+        guard let item = loadedItem, player.currentItem === item, item.status != .failed else {
             let start = pendingStartMs ?? timeMs
             pendingStartMs = nil
             load(index, startAtMs: start)
             return
         }
-        player.play(); isPlaying = true; updateNowPlaying()
+        player.play()
+        isPlaying = true
+        watch(item)
+        updateNowPlaying()
     }
     func next() {
         guard hasNext else { return }
@@ -207,9 +227,13 @@ final class TVMusicPlayer {
     }
 
     func stop() {
+        recoveryTask?.cancel(); recoveryTask = nil
+        stallWatch.cancel()
+        playbackMessage = nil
         finishCurrent(scrobble: false)
         dropPrepared()
         player.removeAllItems()
+        streamAPI = nil
         queue = []; index = 0; isPlaying = false; pendingStartMs = nil
         artwork = nil
         timeMs = 0; durationMs = 0
@@ -255,10 +279,12 @@ final class TVMusicPlayer {
     }
 
     func restore(session: TVSession) {
-        guard queue.isEmpty, let serverID = session.api?.serverID,
+        guard queue.isEmpty, let api = session.api,
               let data = try? Data(contentsOf: Self.savedQueueURL),
               let saved = try? JSONDecoder().decode(SavedQueue.self, from: data),
-              saved.serverID == serverID, !saved.items.isEmpty else { return }
+              saved.serverID == api.serverID, !saved.items.isEmpty else { return }
+        streamAPI = api
+        qualityPath = nil
         self.session = session
         queue = saved.items
         let checkpoint = (try? Data(contentsOf: Self.checkpointURL)).flatMap { try? JSONDecoder().decode(Checkpoint.self, from: $0) }
@@ -273,28 +299,36 @@ final class TVMusicPlayer {
         updateNowPlaying()
     }
 
-    private func load(_ i: Int, startAtMs: Int? = nil, restart: Bool = false) {
-        guard let api = session?.api, queue.indices.contains(i) else { return }
-        if !restart { restartedConversion = false }
+    private func load(_ i: Int, startAtMs: Int? = nil, route: PlexServerAPI? = nil) {
+        guard let api = route ?? streamAPI ?? session?.api, queue.indices.contains(i) else { return }
+        recoveryTask?.cancel(); recoveryTask = nil
+        if route == nil { recoveryAttempts = 0 }
+        let path = NetworkMonitor.shared.pathGeneration
+        if route == nil, qualityPath != path {
+            musicBitrate = session?.isRelayConnection == true ? 128 : 0
+        }
+        qualityPath = path
+        playbackMessage = nil
+        dropPrepared()
+        streamAPI = api
         index = i
         let item = queue[i]
         let sid = UUID().uuidString
-        let src = source(item, api: api, sessionID: sid, forceConversion: restart)
+        let src = source(item, api: api, sessionID: sid, forceConversion: musicBitrate > 0)
         sessionID = sid
         transcoding = src.transcode
         timeMs = 0
         durationMs = item.duration ?? 0
         let avItem = AVPlayerItem(url: src.url)
-        dropPrepared()
         player.removeAllItems()
         player.insert(avItem, after: nil)
-        attach(avItem)
         if let startAtMs, startAtMs > 0 {
             player.seek(to: CMTime(value: CMTimeValue(startAtMs), timescale: 1000))
             timeMs = startAtMs
         }
-        player.play()
         isPlaying = true
+        attach(avItem)
+        player.play()
         lastReport = .distantPast
         saveQueue()
         loadArtwork(item)
@@ -303,18 +337,19 @@ final class TVMusicPlayer {
 
     private func source(_ item: PlexMetadata, api: PlexServerAPI, sessionID: String,
                         forceConversion: Bool = false) -> (url: URL, transcode: Bool) {
-        if !forceConversion, PlaybackDecider.shouldDirectPlay(item, quality: .original),
+        if !forceConversion, musicBitrate == 0, PlaybackDecider.shouldDirectPlay(item, quality: .original),
            let url = PlaybackDecider.directURL(api: api, item: item) {
             return (url, false)
         }
         return (PlaybackDecider.transcodeURL(api: api, item: item, quality: .original, sessionID: sessionID,
-                                            isLocal: session?.isLocalConnection ?? false, music: true), true)
+                                            isLocal: session?.isLocalConnection ?? false, music: true, musicBitrate: musicBitrate), true)
     }
 
     /// Watches the playing song for failure and its end.
     private func attach(_ avItem: AVPlayerItem) {
         loadedItem = avItem
-        statusObservation = avItem.observe(\.status) { [weak self] item, _ in
+        watch(avItem)
+        statusObservation = avItem.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             guard item.status == .failed else { return }
             DispatchQueue.main.async { self?.songFailed(item) }
         }
@@ -325,6 +360,16 @@ final class TVMusicPlayer {
                 self.trackEnded()
             }
         }
+    }
+
+    private func watch(_ avItem: AVPlayerItem) {
+        stallWatch.start(position: { [weak self, weak avItem] in
+            guard let self, let avItem, self.loadedItem === avItem, self.isPlaying else { return nil }
+            let time = avItem.currentTime().seconds
+            return time.isFinite ? time : 0
+        }, stalled: { [weak self, weak avItem] in
+            if let avItem { self?.songFailed(avItem, stalled: true) }
+        })
     }
 
     private func loadArtwork(_ item: PlexMetadata) {
@@ -355,11 +400,16 @@ final class TVMusicPlayer {
         let n = naturalNext
         if let p = prepared, let n, queue[n].ratingKey == p.ratingKey { prepared?.index = n; return }
         dropPrepared()
-        guard let n, let current = player.currentItem, !TVSleepTimer.shared.atEndOfItem, let api = session?.api else { return }
+        guard let n, let current = player.currentItem, player.timeControlStatus == .playing,
+              !TVSleepTimer.shared.atEndOfItem, let api = streamAPI else { return }
+        let remaining = durationMs - timeMs
+        guard remaining > 0, remaining <= 25_000,
+              current.loadedTimeRanges.contains(where: { $0.timeRangeValue.end.seconds >= Double(timeMs + min(8_000, remaining)) / 1000 })
+        else { return }
         let item = queue[n], sid = UUID().uuidString
         let src = source(item, api: api, sessionID: sid)
         let avItem = AVPlayerItem(url: src.url)
-        avItem.preferredForwardBufferDuration = 60
+        avItem.preferredForwardBufferDuration = 10
         player.insert(avItem, after: current)
         prepared = (avItem, n, item.ratingKey, src.transcode, sid)
         // A queued song that fails is dropped; the end of this one then loads it the usual way.
@@ -375,7 +425,7 @@ final class TVMusicPlayer {
     private func dropPrepared() {
         guard let p = prepared else { return }
         player.remove(p.item)
-        if p.transcode, let api = session?.api { Task { await api.stopTranscode(sessionID: p.sessionID) } }
+        if p.transcode, let api = streamAPI { Task { await api.stopTranscode(sessionID: p.sessionID) } }
         prepared = nil
         preparedObservation = nil
     }
@@ -387,7 +437,7 @@ final class TVMusicPlayer {
         index = p.index
         sessionID = p.sessionID
         transcoding = p.transcode
-        restartedConversion = false
+        recoveryAttempts = 0
         timeMs = 0
         durationMs = queue[index].duration ?? 0
         attach(p.item)
@@ -404,32 +454,64 @@ final class TVMusicPlayer {
 
     private func tick() {
         let s = player.currentTime().seconds
-        if s.isFinite { timeMs = Int(s * 1000) }
+        if player.currentItem === loadedItem, loadedItem != nil, s.isFinite { timeMs = Int(s * 1000) }
         if let d = player.currentItem?.duration.seconds, d.isFinite, d > 0 { durationMs = Int(d * 1000) }
+        if isPlaying, prepared == nil { prepareNext() }
         if isPlaying, Date().timeIntervalSince(lastReport) >= 10 { report("playing") }
         if isPlaying, Date().timeIntervalSince(lastSave) >= 15 { saveQueue() }
     }
 
-    /// Try a compatible stream once, then continue to the next song if it still fails.
-    private func songFailed(_ item: AVPlayerItem) {
-        guard loadedItem === item, player.currentItem === item else { return }
-        if !restartedConversion {
-            restartedConversion = true
-            if transcoding, let api = session?.api {
-                let failedSession = sessionID
-                Task { await api.stopTranscode(sessionID: failedSession) }
-            }
-            return load(index, startAtMs: timeMs, restart: true)
-        }
-        finishCurrent(scrobble: false)
-        if index + 1 < queue.count {
-            load(index + 1)
-        } else {
-            dropPrepared()
+    /// Keep the song and queue through a transient outage.
+    private func songFailed(_ item: AVPlayerItem, stalled: Bool = false) {
+        guard loadedItem === item, isPlaying, recoveryTask == nil, let api = streamAPI else { return }
+        stallWatch.cancel()
+        dropPrepared()
+        let position = timeMs, failedIndex = index
+        if recoveryAttempts >= 3 {
+            finishCurrent(scrobble: false)
+            player.pause()
             player.removeAllItems()
+            loadedItem = nil
+            pendingStartMs = position
             isPlaying = false
+            playbackMessage = "Connection interrupted. Press Play to retry this song."
             updateNowPlaying()
             saveQueue()
+            return
+        }
+        recoveryAttempts += 1
+        let cap = recoveryAttempts == 1 ? 128 : 64
+        musicBitrate = musicBitrate == 0 ? cap : min(musicBitrate, cap)
+        playbackMessage = "Reconnecting…"
+        recoveryTask = Task { [weak self] in
+            for delay in [0, 2, 5] {
+                if delay > 0 {
+                    do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                }
+                guard !Task.isCancelled else { return }
+                if let route = try? await ConnectionResolver.playbackRoute(replacing: api) {
+                    guard let self, !Task.isCancelled, self.loadedItem === item,
+                          self.index == failedIndex, self.isPlaying else { return }
+                    if stalled, self.player.timeControlStatus == .playing, self.timeMs > position + 500 {
+                        self.playbackMessage = nil
+                        self.recoveryTask = nil
+                        self.attach(item)
+                        return
+                    }
+                    self.recoveryTask = nil
+                    if ServerDirectory.shared.server(id: route.serverID)?.connections
+                        .first(where: { $0.uri == route.baseURL.absoluteString })?.relay == true {
+                        self.musicBitrate = min(128, self.musicBitrate)
+                    }
+                    self.finishCurrent(scrobble: false)
+                    self.load(failedIndex, startAtMs: position, route: route)
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled, self.loadedItem === item, self.index == failedIndex else { return }
+            self.recoveryTask = nil
+            self.recoveryAttempts = 3
+            self.songFailed(item)
         }
     }
 
@@ -453,8 +535,10 @@ final class TVMusicPlayer {
     /// server change can't send this account's progress to another.
     private func finishCurrent(scrobble: Bool) {
         guard loadedItem != nil else { return }
+        stallWatch.cancel()
+        recoveryTask?.cancel(); recoveryTask = nil
         loadedItem = nil
-        guard let item = current, let api = session?.api else { return }
+        guard let item = current, let api = streamAPI else { return }
         let time = timeMs, id = sessionID, wasTranscoding = transcoding
         Task {
             if scrobble { await TVPlaybackReporting.reportFinished(item, sessionID: id, api: api, fallbackMs: time) }
@@ -464,7 +548,7 @@ final class TVMusicPlayer {
     }
 
     private func report(_ state: String) {
-        guard loadedItem != nil, let item = current, let api = session?.api else { return }
+        guard loadedItem != nil, let item = current, let api = streamAPI else { return }
         lastReport = Date()
         let time = timeMs, id = sessionID
         Task { await TVPlaybackReporting.report(item, state: state, timeMs: time, sessionID: id, api: api) }
@@ -529,6 +613,9 @@ struct TVNowPlayingView: View {
                     .font(.title2)
                     .buttonStyle(TVActionStyle())
                     .focusSection()
+                    if let message = music.playbackMessage {
+                        Text(message).font(.callout).foregroundStyle(.secondary)
+                    }
                 }
                 .frame(width: 620)
                 VStack(alignment: .leading, spacing: 16) {

@@ -1248,7 +1248,7 @@ struct SettingsView: View {
                 VStack(spacing: 6) {
                     Text("LotsOfMedia \(PlexClient.version) · Client ID \(PlexClient.identifier.prefix(8))")
                     Text("© 2026 John Walter. All rights reserved.")
-                    Text("Plex is a trademark of Plex, Inc. This app is not affiliated with or endorsed by Plex.")
+                    Text("Plex is a trademark of Plex, Inc. LotsOfMedia is independently developed and has no affiliation with or endorsement from Plex, Inc. or the Jellyfin Project.")
                         .font(.caption2)
                 }
                 .frame(maxWidth: .infinity)
