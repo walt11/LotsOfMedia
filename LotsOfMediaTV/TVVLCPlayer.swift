@@ -97,7 +97,7 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
                 if self.errorMessage != nil || self.mediaPlayer.state == .error || self.mediaPlayer.state == .stopped { self.retry() }
             }
         }
-        // The app may play audio in the background for music; a video stops when it's left.
+        // Pause and report the video's position when the app goes to the background.
         backgroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, !self.stopped, self.mediaPlayer.isPlaying || self.isBuffering else { return }

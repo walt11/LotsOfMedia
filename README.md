@@ -27,7 +27,7 @@ AI coding assistants were used during the creation of this app.
   - Resume points, with progress reported to the server via `/:/timeline`.
   - Mark watched or unwatched.
   - Watch history (from any device), with screens refreshing when you return to the app so progress made elsewhere shows up.
-- **Music**: background audio with a queue and shuffle, lock-screen and Control Center controls, and a mini player plus a full Now Playing screen.
+- **Music on iPhone and iPad**: background audio with a queue and shuffle, lock-screen and Control Center controls, and a mini player plus a full Now Playing screen.
 - **Lyrics**: from your server when it has them; timed lyrics follow along and scroll, and tapping a line jumps there.
 - **Sound Check**: songs play at a consistent volume using the server's loudness analysis (Playback Preferences).
 - **Skip Intro / Skip Credits**: uses Plex's intro and credits markers. At the final credits a "Next Episode in 10" countdown rolls into the next episode, with a "Watch Credits" option.
@@ -148,6 +148,8 @@ xcodebuild test -project LotsOfMedia.xcodeproj -scheme LotsOfMedia -destination 
 ## Apple TV
 
 The `LotsOfMediaTV` target is the same app on Apple TV (one purchase covers both with Universal Purchase): Home with Continue Watching and a Top Shelf, Library with sort, filters, collections, playlists and photos, detail pages with trailers, extras and cast pages, Live TV with a guide and a playing window, music with a saved, editable queue, Up Next, a sleep timer, Plex Home profiles, and the built-in player (TVVLCKit). Top Shelf links carry their server, so they never open another server's item.
+
+Music continues while you browse inside LotsOfMedia on Apple TV. Leaving the app pauses the track, and you can press Play to resume when you return.
 
 ## Platform and provider capabilities
 

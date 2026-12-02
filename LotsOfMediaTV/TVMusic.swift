@@ -67,14 +67,32 @@ final class TVMusicPlayer {
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 1, preferredTimescale: 1), queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
+        NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.appDidEnterBackground() }
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isActive, !self.yielded else { return }
+                self.registerCommands()
+                self.updateNowPlaying()
+            }
+        }
         registerCommands()
     }
 
+    private var canPlay: Bool { UIApplication.shared.applicationState != .background }
+
+    private func appDidEnterBackground() {
+        if isPlaying { pause() }
+        guard !yielded else { return }
+        unregisterCommands()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
     /// The remote's Play/Pause and the system's Now Playing controls for the music. While the app has
-    /// these, tvOS sends the remote's Play/Pause here rather than to a video on screen, so they're
-    /// only registered while music is what's playing.
+    /// these, tvOS sends the remote's Play/Pause here. Release them when a video takes over or the app leaves the foreground.
     private func registerCommands() {
-        guard !commandsRegistered else { return }
+        guard canPlay, !commandsRegistered else { return }
         commandsRegistered = true
         let center = MPRemoteCommandCenter.shared()
         center.playCommand.addTarget { [weak self] _ in MainActor.assumeIsolated { self?.resume() }; return .success }
@@ -115,14 +133,13 @@ final class TVMusicPlayer {
 
     /// Music is playing again: it takes Now Playing and the remote's commands back.
     private func reclaim() {
-        guard yielded else { return }
         yielded = false
         registerCommands()
     }
 
     func play(_ tracks: [PlexMetadata], start: Int = 0, session: TVSession) {
         let playable = tracks.filter { $0.kind == .track }
-        guard !playable.isEmpty, session.api != nil else { return }
+        guard canPlay, !playable.isEmpty, session.api != nil else { return }
         finishCurrent(scrobble: false)
         dropPrepared()
         pendingStartMs = nil
@@ -149,7 +166,7 @@ final class TVMusicPlayer {
         saveQueue()
     }
     func resume() {
-        guard current != nil else { return }
+        guard canPlay, current != nil else { return }
         reclaim()
         // A restored queue loads its song on the first press of play.
         guard let item = loadedItem, player.currentItem === item, item.status != .failed else {
@@ -300,7 +317,7 @@ final class TVMusicPlayer {
     }
 
     private func load(_ i: Int, startAtMs: Int? = nil, route: PlexServerAPI? = nil) {
-        guard let api = route ?? streamAPI ?? session?.api, queue.indices.contains(i) else { return }
+        guard canPlay, let api = route ?? streamAPI ?? session?.api, queue.indices.contains(i) else { return }
         recoveryTask?.cancel(); recoveryTask = nil
         if route == nil { recoveryAttempts = 0 }
         let path = NetworkMonitor.shared.pathGeneration
@@ -519,7 +536,7 @@ final class TVMusicPlayer {
         finishCurrent(scrobble: true)
         // Already playing the lined-up song (gapless)?
         let lined = prepared.flatMap { p in player.currentItem === p.item && queue.indices.contains(p.index) && queue[p.index].ratingKey == p.ratingKey ? p : nil }
-        if TVSleepTimer.shared.shouldStopAtItemEnd() {
+        if TVSleepTimer.shared.shouldStopAtItemEnd() || !isPlaying || !canPlay {
             if let lined { adopt(lined, play: false) } else { player.pause(); isPlaying = false }
             updateNowPlaying()
             return
@@ -555,8 +572,8 @@ final class TVMusicPlayer {
     }
 
     private func updateNowPlaying() {
-        // A video has Now Playing.
-        if yielded { return }
+        // A video or a different app may own the system's Now Playing controls.
+        guard canPlay, !yielded else { return }
         guard let item = current else { MPNowPlayingInfoCenter.default().nowPlayingInfo = nil; return }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: item.title,

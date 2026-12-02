@@ -951,8 +951,7 @@ final class TVLiveNow {
         }
     }
 
-    /// At the Home Screen: the channel pauses, full screen too. (The app may play audio in the
-    /// background for music, so it would otherwise be heard there.)
+    /// Leaving the app pauses the channel in both the corner window and full screen.
     func appDidEnterBackground(at date: Date = Date()) {
         wentToBackground = date
         guard let controller, controller.player.rate != 0 else { return }

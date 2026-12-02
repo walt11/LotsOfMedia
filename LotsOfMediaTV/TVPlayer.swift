@@ -159,7 +159,7 @@ final class TVPlaybackController: NSObject {
         sleepObserver = NotificationCenter.default.addObserver(forName: .tvSleepTimerFired, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.player.pause() }
         }
-        // The app may play audio in the background for music; a video stops when it's left.
+        // Save the video's paused position when the app goes to the background.
         backgroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.pauseForBackground() }
         }
