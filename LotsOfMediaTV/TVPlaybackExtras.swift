@@ -51,6 +51,17 @@ enum TVDisplayMatch {
     }
 }
 
+// MARK: - Transport controls
+
+enum TVPlaybackPosition {
+    /// Leave a short tail so the viewer can see the ending before the player advances or closes.
+    static func endTarget(durationMs: Int, after positionMs: Int) -> Int? {
+        guard durationMs > 0 else { return nil }
+        let target = durationMs - min(5_000, max(1, durationMs / 10))
+        return target > positionMs ? target : nil
+    }
+}
+
 // MARK: - Up Next
 
 /// The next episode after the one playing, and when to offer it: at the final credits, or 30

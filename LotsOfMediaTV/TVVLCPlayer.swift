@@ -20,6 +20,7 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
     private(set) var timeMs = 0 { didSet { if timeMs / 1000 != clock.timeMs / 1000 { clock.timeMs = timeMs } } }
     private(set) var durationMs = 0 { didSet { if durationMs != clock.durationMs { clock.durationMs = durationMs } } }
     @Published private(set) var isPlaying = false
+    @Published private(set) var canSeek = false
     @Published private(set) var isBuffering = true
     @Published private(set) var audioTracks: [Track] = []
     @Published private(set) var subtitleTracks: [Track] = []
@@ -114,6 +115,7 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
     private func load(_ i: Int, resume: Bool, startMs: Int? = nil, recovering: Bool = false) async {
         guard !stopped, let api = playbackAPI, queue.indices.contains(i) else { return onFinish() }
         stallWatch.cancel()
+        canSeek = false
         if !recovering {
             closeConversion()
             recoveryTask?.cancel(); recoveryTask = nil
@@ -242,7 +244,40 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
     func skip(seconds: Int) {
         if seconds >= 0 { mediaPlayer.jumpForward(Int32(seconds)) } else { mediaPlayer.jumpBackward(Int32(-seconds)) }
     }
-    func seek(toMs ms: Int) { mediaPlayer.time = VLCTime(int: Int32(max(0, ms))) }
+    func seek(toMs ms: Int) {
+        guard !stopped, !ending, mediaPlayer.isSeekable else { return }
+        let target = min(max(ms, 0), durationMs > 0 ? durationMs : Int(Int32.max))
+        mediaPlayer.time = VLCTime(int: Int32(clamping: target))
+        // VLC might not send another time event until a paused video resumes.
+        timeMs = target
+        updateSkip()
+        updateUpNext()
+        updateNowPlaying()
+    }
+
+    func jumpToEnd() {
+        guard let target = TVPlaybackPosition.endTarget(durationMs: durationMs, after: timeMs) else { return }
+        seek(toMs: target)
+    }
+
+    /// Hold the picture while choosing a new position. Keep the user's play or pause intent.
+    func pauseForScrubbing() -> Bool {
+        let wasPlaying = playbackRequested
+        if wasPlaying { pausePlayback() }
+        return wasPlaying
+    }
+
+    func playAfterScrubbing() {
+        guard !stopped, !ending, errorMessage == nil, UIApplication.shared.applicationState != .background else { return }
+        playbackRequested = true
+        mediaPlayer.play()
+    }
+
+    private func refreshSeekAvailability() {
+        let available = !stopped && !ending && errorMessage == nil && durationMs > 0 && mediaPlayer.isSeekable
+        if canSeek != available { canSeek = available }
+    }
+
     func selectAudio(_ id: Int32) { mediaPlayer.currentAudioTrackIndex = id; currentAudio = id }
     func selectSubtitle(_ id: Int32) { mediaPlayer.currentVideoSubTitleIndex = id; currentSubtitle = id }
 
@@ -295,6 +330,7 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
     func stop() {
         guard !stopped else { return }
         stopped = true
+        canSeek = false
         stallWatch.cancel()
         recoveryTask?.cancel()
         closeConversion()
@@ -329,12 +365,20 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
         lastPlayerState = state
         switch state {
         case .buffering, .opening: setBuffering(true)
-        case .playing: setBuffering(false); if !isPlaying { isPlaying = true }
-        case .paused: playbackRequested = false; if isPlaying { isPlaying = false }; setBuffering(false)
+        case .playing:
+            setBuffering(false)
+            if !isPlaying { isPlaying = true }
+            refreshSeekAvailability()
+        case .paused:
+            playbackRequested = false
+            if isPlaying { isPlaying = false }
+            setBuffering(false)
+            refreshSeekAvailability()
         case .ended, .stopped:
             isPlaying = false
+            canSeek = false
             if !stopped, state == .ended || (durationMs > 0 && timeMs > durationMs - 3000) { stallWatch.cancel(); itemEnded() }
-        case .error: recoverStream()
+        case .error: canSeek = false; recoverStream()
         default: break
         }
         // VLC draws its own picture, so tvOS doesn't know a video is playing: keep the TV awake.
@@ -346,6 +390,7 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
     private func timeChanged() {
         timeMs = Int(mediaPlayer.time.intValue)
         if let length = mediaPlayer.media?.length.intValue, length > 0, Int(length) != durationMs { durationMs = Int(length) }
+        refreshSeekAvailability()
         setBuffering(false)
         if !tracksApplied { refreshTracks() }
         updateSkip()
@@ -462,16 +507,23 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
 /// click left/right to skip 10 seconds, play/pause to pause, up/down or select for the controls.
 struct TVVLCPlayerView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var playback: TVVLCPlaybackController
     @State private var controlsVisible = true
     @State private var hideTask: Task<Void, Never>?
     @State private var choosing: TrackKind?
+    @State private var scrub: ScrubSelection?
     @FocusState private var focus: Focus?
     @FocusState private var upNextFocused: Bool
 
     enum TrackKind: Identifiable { case audio, subtitles, sleep, options, speed, sync, zoom; var id: Self { self } }
 
-    enum Focus: Hashable { case surface, back, play, forward, audio, subtitles, skip }
+    enum Focus: Hashable { case surface, timeline, startOver, back, play, forward, jumpToEnd, audio, subtitles, skip }
+
+    private struct ScrubSelection {
+        var timeMs: Int
+        let wasPlaying: Bool
+    }
 
     init(request: TVPlayRequest, session: TVSession) {
         _playback = StateObject(wrappedValue: TVVLCPlaybackController(request: request, session: session))
@@ -489,8 +541,8 @@ struct TVVLCPlayerView: View {
                 .focused($focus, equals: .surface)
                 .onMoveCommand { dir in
                     switch dir {
-                    case .left: playback.skip(seconds: -10)
-                    case .right: playback.skip(seconds: 10)
+                    case .left: playback.skip(seconds: -10); showControls()
+                    case .right: playback.skip(seconds: 10); showControls()
                     default: showControls()
                     }
                 }
@@ -513,7 +565,7 @@ struct TVVLCPlayerView: View {
                 Spacer()
                 if controlsVisible { controls.transition(.opacity) }
             }
-            if let left = playback.upNextLeft, let next = playback.upNext {
+            if scrub == nil, let left = playback.upNextLeft, let next = playback.upNext {
                 VStack {
                     Spacer()
                     HStack {
@@ -525,7 +577,7 @@ struct TVVLCPlayerView: View {
                     }
                 }
                 .transition(.move(edge: .trailing).combined(with: .opacity))
-            } else if let label = playback.skipLabel {
+            } else if scrub == nil, let label = playback.skipLabel {
                 VStack {
                     Spacer()
                     HStack {
@@ -575,9 +627,19 @@ struct TVVLCPlayerView: View {
             }
             Button("Cancel", role: .cancel) {}
         }
-        .onPlayPauseCommand { playback.togglePlay(); showControls() }
+        .onPlayPauseCommand {
+            if scrub != nil { finishScrubbing(seek: true, play: true) } else { playback.togglePlay() }
+            showControls()
+        }
         .onExitCommand {
-            if controlsVisible && playback.isPlaying { hideControls() } else { playback.stop(); dismiss() }
+            if scrub != nil {
+                finishScrubbing(seek: false)
+            } else if controlsVisible && playback.isPlaying {
+                hideControls()
+            } else {
+                playback.stop()
+                dismiss()
+            }
         }
         .onAppear {
             playback.onFinish = { dismiss() }
@@ -589,11 +651,20 @@ struct TVVLCPlayerView: View {
             }
             #endif
         }
-        .onDisappear { playback.stop() }
+        .onDisappear { hideTask?.cancel(); playback.stop() }
         .animation(.easeInOut(duration: 0.2), value: controlsVisible)
         .animation(.easeInOut(duration: 0.3), value: playback.upNextLeft == nil)
+        .onChange(of: focus) { _, newFocus in
+            if newFocus != .timeline { finishScrubbing(seek: false) }
+            noteActivity()
+        }
+        .onChange(of: playback.canSeek) { _, available in
+            if !available { finishScrubbing(seek: false, play: false) }
+        }
         // Up Next takes focus when it appears, so a click plays the next episode.
-        .onChange(of: playback.upNextLeft == nil) { _, gone in if !gone { upNextFocused = true } }
+        .onChange(of: playback.upNextLeft == nil) { _, gone in
+            if !gone, scrub == nil, focus != .timeline { upNextFocused = true }
+        }
     }
 
     private var controls: some View {
@@ -602,14 +673,45 @@ struct TVVLCPlayerView: View {
                 Text(item.kind == .episode ? (item.grandparentTitle ?? item.title) : item.title).font(.title2.bold())
                 if item.kind == .episode, let line = item.subtitleLine { Text(line).foregroundStyle(.secondary) }
             }
-            TVPlaybackProgress(clock: playback.clock)
+            TVPlaybackTimeline(clock: playback.clock, previewMs: scrub?.timeMs, highlighted: focus == .timeline,
+                               select: selectTimeline, adjust: adjustTimeline)
+                .disabled(!playback.canSeek)
+                .focused($focus, equals: .timeline)
+                .onMoveCommand(perform: playback.canSeek ? moveOnTimeline : nil)
+                .background {
+                    TVTimelineHoldInput(enabled: playback.canSeek && focus == .timeline && scenePhase == .active) { steps, began in
+                        if began { beginScrubbing() }
+                        if scrub != nil { adjustTimeline(steps) }
+                    }
+                }
             HStack(spacing: 30) {
+                Button {
+                    playback.seek(toMs: 0)
+                    noteActivity()
+                } label: {
+                    Label("Start Over", systemImage: "backward.end.fill")
+                        .labelStyle(.iconOnly)
+                }
+                .accessibilityLabel("Start Over")
+                .disabled(!playback.canSeek)
+                .focused($focus, equals: .startOver)
                 Button { playback.skip(seconds: -10); noteActivity() } label: { Image(systemName: "gobackward.10") }
                     .focused($focus, equals: .back)
                 Button { playback.togglePlay(); noteActivity() } label: { Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill") }
                     .focused($focus, equals: .play)
                 Button { playback.skip(seconds: 10); noteActivity() } label: { Image(systemName: "goforward.10") }
                     .focused($focus, equals: .forward)
+                Button {
+                    playback.jumpToEnd()
+                    noteActivity()
+                } label: {
+                    Label("Jump to End", systemImage: "forward.end.fill")
+                        .labelStyle(.iconOnly)
+                }
+                .accessibilityLabel("Jump to End")
+                .accessibilityHint("Jumps to the final seconds of the video")
+                .disabled(!playback.canSeek)
+                .focused($focus, equals: .jumpToEnd)
                 Spacer()
                 if playback.audioTracks.count > 1 {
                     Button { hideTask?.cancel(); playback.syncCurrentTracks(); choosing = .audio } label: { Label("Audio", systemImage: "speaker.wave.2") }
@@ -664,29 +766,226 @@ struct TVVLCPlayerView: View {
         if playback.upNextLeft != nil { upNextFocused = true } else { focus = playback.skipLabel != nil ? .skip : .surface }
     }
 
+    private func selectTimeline() {
+        if scrub == nil { beginScrubbing() } else { finishScrubbing(seek: true) }
+    }
+
+    private func beginScrubbing() {
+        guard playback.canSeek, scrub == nil else { return }
+        hideTask?.cancel()
+        scrub = ScrubSelection(timeMs: playback.timeMs, wasPlaying: playback.pauseForScrubbing())
+    }
+
+    private func finishScrubbing(seek: Bool, play: Bool? = nil) {
+        guard let scrub else { return }
+        self.scrub = nil
+        if seek { playback.seek(toMs: scrub.timeMs) }
+        if play ?? scrub.wasPlaying { playback.playAfterScrubbing() }
+        noteActivity()
+    }
+
+    private func moveOnTimeline(_ direction: MoveCommandDirection) {
+        switch direction {
+        case .left, .right:
+            beginScrubbing()
+            adjustTimeline(direction == .right ? 1 : -1)
+        case .down:
+            finishScrubbing(seek: false)
+            focus = .play
+        case .up:
+            finishScrubbing(seek: false)
+            if playback.upNextLeft != nil { upNextFocused = true }
+            else if playback.skipLabel != nil { focus = .skip }
+        @unknown default:
+            break
+        }
+    }
+
+    private func adjustTimeline(_ steps: Int) {
+        let length = playback.durationMs
+        // Scale with the video, with steps from one second to one minute.
+        let step = min(60_000, max(1_000, length / 100))
+        let target = min(max((scrub?.timeMs ?? playback.timeMs) + steps * step, 0), length)
+        if let scrub {
+            if scrub.timeMs != target { self.scrub?.timeMs = target }
+        } else {
+            playback.seek(toMs: target)
+        }
+    }
+
     private func noteActivity() {
         hideTask?.cancel()
+        guard scrub == nil, focus != .timeline else { return }
         hideTask = Task {
             try? await Task.sleep(for: .seconds(5))
-            // Never hide while a track choice is open.
             if !Task.isCancelled, playback.isPlaying, choosing == nil { hideControls() }
         }
     }
 }
 
-/// Progress bar and times; the only part that redraws as playback moves.
-private struct TVPlaybackProgress: View {
+/// The preview stays in the timeline so playback clock updates don't redraw the controls.
+private struct TVPlaybackTimeline: View {
     @ObservedObject var clock: TVPlaybackClock
+    let previewMs: Int?
+    let highlighted: Bool
+    let select: () -> Void
+    let adjust: (Int) -> Void
 
     var body: some View {
-        VStack(spacing: 8) {
-            ProgressView(value: Double(clock.timeMs), total: Double(max(clock.durationMs, 1))).tint(TVTheme.accent)
-            HStack {
-                Text(Fmt.clock(seconds: Double(clock.timeMs) / 1000))
-                Spacer()
-                Text("-" + Fmt.clock(seconds: Double(max(0, clock.durationMs - clock.timeMs)) / 1000))
+        let position = max(0, previewMs ?? clock.timeMs)
+        let fraction = min(1, Double(position) / Double(max(1, clock.durationMs)))
+        let elapsed = Fmt.clock(seconds: Double(position) / 1000)
+        Button(action: select) {
+            VStack(spacing: 4) {
+                GeometryReader { geometry in
+                    let width = geometry.size.width
+                    let thumbSize: CGFloat = 16
+                    ZStack(alignment: .leading) {
+                        if highlighted {
+                            Capsule().fill(.black.opacity(0.55)).frame(height: 20)
+                        }
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color(white: highlighted ? 0.40 : 0.32))
+                            Capsule().fill(TVTheme.accent.opacity(0.87)).frame(width: width * fraction)
+                        }
+                        .frame(height: 7)
+                        if highlighted {
+                            Circle().fill(Color(white: 0.88))
+                                .frame(width: thumbSize, height: thumbSize)
+                                .offset(x: max(0, width - thumbSize) * fraction)
+                        }
+                    }
+                    .frame(maxHeight: .infinity)
+                }
+                .frame(height: 26)
+
+                HStack {
+                    Text(elapsed)
+                    Spacer()
+                    if previewMs != nil {
+                        Text("Hold Left or Right to move faster · Select to jump")
+                    } else if highlighted {
+                        Text("Select to scrub")
+                    }
+                    Spacer()
+                    Text("-" + Fmt.clock(seconds: Double(max(0, clock.durationMs - position)) / 1000))
+                }
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(highlighted ? .white : .white.opacity(0.75))
             }
-            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TimelineButtonStyle())
+        .focusEffectDisabled()
+        .accessibilityLabel("Playback Position")
+        .accessibilityValue(elapsed)
+        .accessibilityHint(previewMs == nil ? "Select to scrub" : "Select to jump to this position")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: adjust(1)
+            case .decrement: adjust(-1)
+            @unknown default: break
+            }
+        }
+        .accessibilityIdentifier("tv-playback-timeline")
+    }
+
+    /// The plain style adds a bright system highlight on tvOS. The track and thumb show focus here.
+    private struct TimelineButtonStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.opacity(configuration.isPressed ? 0.85 : 1)
+        }
+    }
+}
+
+/// Observes directional holds while the timeline owns focus. Short presses and swipes still
+/// arrive through SwiftUI's move command, and the player only seeks when the viewer commits.
+private struct TVTimelineHoldInput: UIViewRepresentable {
+    let enabled: Bool
+    let advance: (_ steps: Int, _ began: Bool) -> Void
+
+    func makeUIView(context: Context) -> HoldView { HoldView() }
+
+    func updateUIView(_ view: HoldView, context: Context) {
+        view.advance = advance
+        view.setEnabled(enabled)
+    }
+
+    static func dismantleUIView(_ view: HoldView, coordinator: Void) { view.detach() }
+
+    final class HoldView: UIView, UIGestureRecognizerDelegate {
+        var advance: ((Int, Bool) -> Void)?
+        private weak var gestureWindow: UIWindow?
+        private lazy var left = recognizer(for: .leftArrow)
+        private lazy var right = recognizer(for: .rightArrow)
+        private weak var activeHold: UILongPressGestureRecognizer?
+        private var repeatTask: Task<Void, Never>?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard gestureWindow !== window else { return }
+            detach()
+            if let window {
+                window.addGestureRecognizer(left)
+                window.addGestureRecognizer(right)
+                gestureWindow = window
+            }
+        }
+
+        func setEnabled(_ enabled: Bool) {
+            guard left.isEnabled != enabled else { return }
+            left.isEnabled = enabled
+            right.isEnabled = enabled
+            if !enabled { stopRepeating() }
+        }
+
+        func detach() {
+            stopRepeating()
+            gestureWindow?.removeGestureRecognizer(left)
+            gestureWindow?.removeGestureRecognizer(right)
+            gestureWindow = nil
+        }
+
+        private func recognizer(for direction: UIPress.PressType) -> UILongPressGestureRecognizer {
+            let gesture = UILongPressGestureRecognizer(target: self, action: #selector(held(_:)))
+            gesture.allowedPressTypes = [NSNumber(value: direction.rawValue)]
+            gesture.allowedTouchTypes = []
+            gesture.minimumPressDuration = 0.35
+            gesture.delegate = self
+            gesture.isEnabled = false
+            return gesture
+        }
+
+        func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+
+        @objc private func held(_ gesture: UILongPressGestureRecognizer) {
+            switch gesture.state {
+            case .began:
+                stopRepeating()
+                activeHold = gesture
+                let direction = gesture === left ? -1 : 1
+                advance?(direction, true)
+                repeatTask = Task { [weak self] in
+                    let start = ContinuousClock.now
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
+                        guard !Task.isCancelled, let self else { return }
+                        let elapsed = ContinuousClock.now - start
+                        let multiplier = elapsed < .seconds(1) ? 1 : elapsed < .seconds(2) ? 2 : 4
+                        self.advance?(direction * multiplier, false)
+                    }
+                }
+            case .ended, .cancelled, .failed:
+                if activeHold === gesture { stopRepeating() }
+            default:
+                break
+            }
+        }
+
+        private func stopRepeating() {
+            repeatTask?.cancel()
+            repeatTask = nil
+            activeHold = nil
         }
     }
 }

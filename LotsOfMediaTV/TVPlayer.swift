@@ -73,7 +73,13 @@ private struct TVPlayerRepresentable: UIViewControllerRepresentable {
         // Leaving the player stops playback, so a Picture in Picture window would just freeze.
         vc.allowsPictureInPicturePlayback = false
         vc.player = context.coordinator.player
-        vc.transportBarCustomMenuItems = [TVSleepTimer.shared.menu()]
+        let startOver = UIAction(title: "Start Over", image: UIImage(systemName: "backward.end.fill")) { [weak coordinator = context.coordinator] _ in
+            coordinator?.startOver()
+        }
+        let jumpToEnd = UIAction(title: "Jump to End", image: UIImage(systemName: "forward.end.fill")) { [weak coordinator = context.coordinator] _ in
+            coordinator?.jumpToEnd()
+        }
+        vc.transportBarCustomMenuItems = [startOver, jumpToEnd, TVSleepTimer.shared.menu()]
         vc.speeds = PlaybackSpeeds.video.map { AVPlaybackSpeed(rate: $0, localizedName: TVSpeedLabel.text($0)) }
         context.coordinator.viewController = vc
         context.coordinator.start()
@@ -318,6 +324,19 @@ final class TVPlaybackController: NSObject {
            current?.ratingKey == item.ratingKey {
             avItem.externalMetadata = metadata(for: item, artwork: image)
         }
+    }
+
+    func startOver() {
+        guard !stopped, !opening, player.currentItem?.status == .readyToPlay else { return }
+        player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    func jumpToEnd() {
+        guard !stopped, !opening, let item = player.currentItem, item.status == .readyToPlay else { return }
+        let duration = CMTimeConvertScale(item.duration, timescale: 1000, method: .roundTowardZero)
+        let durationMs = duration.isNumeric && duration.value > 0 ? Int(clamping: duration.value) : (current?.duration ?? 0)
+        guard let ms = TVPlaybackPosition.endTarget(durationMs: durationMs, after: currentMs) else { return }
+        player.seek(to: CMTime(value: CMTimeValue(ms), timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
     /// Applies the remembered languages to the file's own tracks, then remembers what the viewer
