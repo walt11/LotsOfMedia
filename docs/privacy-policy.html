@@ -46,6 +46,7 @@ ul{margin:12px 0;padding-left:0;list-style:none;max-width:66ch}
 li{position:relative;padding-left:20px;margin:8px 0;font-size:1.03rem;line-height:1.65}
 li::before{content:"—";position:absolute;left:0;color:var(--sub)}
 strong{color:var(--ink)} a{color:var(--accent)}
+h3{font-family:"Archivo",sans-serif;font-size:1.1rem;margin:28px 0 12px;scroll-margin-top:18px}
 .note{border-left:3px solid var(--accent);padding:4px 0 4px 16px;margin:20px 0;color:var(--sub);font-size:0.95rem;max-width:62ch}
 .note strong{color:var(--ink)}
 .table-wrap{overflow-x:auto}
@@ -55,14 +56,14 @@ th{color:var(--sub);font-weight:600;text-transform:uppercase;letter-spacing:0.04
 footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-family:var(--mono);font-size:0.8rem;color:var(--sub);display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px}
 </style></head><body>
 <div class="wrap">
-  <p class="eyebrow">Privacy Policy — Effective November 29, 2026</p>
+  <p class="eyebrow">Privacy Policy — Effective December 11, 2026</p>
   <h1>How LotsOfMedia handles your data</h1>
-  <p class="dek">LotsOfMedia is an app for watching and listening to media on <strong>your own Plex or Jellyfin server</strong>. The app connects to Plex services, the media servers you choose, and Apple services used by optional features such as Siri, and the National Weather Service if you enable Apple TV weather. <strong>There is no LotsOfMedia server</strong>, app analytics, advertising, or in-app tracking.</p>
+  <p class="dek">LotsOfMedia is an app for watching and listening to media on <strong>your own Plex or Jellyfin server</strong>. The app connects to Plex and the media servers you choose. Optional features can also connect to Apple services, the National Weather Service and Tailscale. <strong>There is no LotsOfMedia server</strong>, app analytics, advertising, or in-app tracking.</p>
 
   <div class="facts">
     <div class="facts-head">
       <div class="title">Privacy Facts</div>
-      <div class="sub">LotsOfMedia v1.0 · net.jwalter.LotsOfMedia</div>
+      <div class="sub">LotsOfMedia · net.jwalter.LotsOfMedia</div>
     </div>
     <div class="facts-row thick">
       <div class="k">Server access<span class="indent">your existing Plex account or a Plex or Jellyfin server you enter</span></div>
@@ -74,11 +75,19 @@ footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-fa
     </div>
     <div class="facts-row">
       <div class="k">Sent to Plex (plex.tv)<span class="indent">sign-in, finding your servers, switching Plex Home users</span></div>
-      <div class="v cond">When you sign in</div>
+      <div class="v cond">Sign-in and refresh</div>
     </div>
     <div class="facts-row">
       <div class="k">Sent to your Plex or Jellyfin server<span class="indent">browsing, playback, progress, playlists and favorites you edit</span></div>
       <div class="v cond">As you use it</div>
+    </div>
+    <div class="facts-row">
+      <div class="k"><a href="#tailscale">Tailscale on Apple TV</a><span class="indent">Plex server checks when you open Add Plex Server or refresh the list</span></div>
+      <div class="v cond">During a scan</div>
+    </div>
+    <div class="facts-row">
+      <div class="k">Tailscale device list<span class="indent">read-only access to device names and IP addresses</span></div>
+      <div class="v cond">Only on request</div>
     </div>
     <div class="facts-row">
       <div class="k">Weather requests<span class="indent">city search goes to Apple; approximate coordinates go to the National Weather Service</span></div>
@@ -100,7 +109,7 @@ footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-fa
   </div>
 
   <nav class="toc">
-    <a href="#plex">1. Plex sign-in &amp; your servers</a>
+    <a href="#plex">1. Plex, Jellyfin &amp; Tailscale</a>
     <a href="#device">2. What stays on your device</a>
     <a href="#not-collect">3. What we don't collect</a>
     <a href="#apple">4. Apple features</a>
@@ -115,13 +124,18 @@ footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-fa
   </nav>
 
   <section id="plex">
-    <div class="sec-head"><span class="sec-num">§01</span><h2>Plex sign-in &amp; your servers</h2></div>
-    <p>To use LotsOfMedia you sign in with your Plex account, through Plex's own sign-in page, or enter a server's address yourself. The app then works directly with:</p>
+    <div class="sec-head"><span class="sec-num">§01</span><h2>Plex, Jellyfin &amp; Tailscale</h2></div>
+    <p>You can sign in through Plex’s own sign-in page or enter a server address yourself. When you use Plex, LotsOfMedia connects directly to the following services.</p>
     <ul>
       <li><strong>plex.tv</strong> — to sign you in, list the servers your account can reach, show and switch between Plex Home users (including the PIN you type for a protected user), and load profile pictures and some artwork.</li>
       <li><strong>Your Plex Media Server</strong> — to browse your libraries, stream and download media, and keep it informed as you use the app: what you play and how far you get (so Continue Watching and watched status stay in sync), playlists you create or edit (including a cover photo you choose for one), Live TV recordings you schedule, and subtitles you search for (your server looks those up with its own subtitle providers).</li>
     </ul>
     <p>If you connect to Jellyfin, your username and password go to the Jellyfin server you enter for sign-in, or you can use Quick Connect. Your selected server receives requests for library content, playback, and supported library changes. Sign-in tokens are stored on your device. Requests can include app and device information such as the version and an installation identifier so the service can recognize the client.</p>
+    <h3 id="tailscale">Finding a Plex server over Tailscale on Apple TV</h3>
+    <p><strong>Automatic scan.</strong> When you open <em>Add Plex Server</em> or refresh the list, LotsOfMedia checks addresses it knows from Plex or saved connections. It may ask your Apple TV’s DNS service, including MagicDNS if enabled, to look up a server name. The app checks each matching address for a Plex server ID without sending your Plex token. This scan does not request your Tailscale device list.</p>
+    <p><strong>Optional device list.</strong> If you choose <em>Load Tailscale Device List</em> and submit the form, LotsOfMedia sends your OAuth client ID and secret directly to Tailscale over HTTPS. It uses a temporary, read-only access token to request your network’s device list. The list can include devices that do not run Plex. The app shows their names and IP addresses so you can choose which device to check. LotsOfMedia keeps the OAuth credentials, access token and list in memory only. You can clear the list with <em>Hide Device List</em> or by leaving <em>Add Plex Server</em>.</p>
+    <p><strong>Connecting to a server.</strong> When you select a device or enter an address, the server receives the app version, device model and a persistent app identifier. It may also receive a Plex token to access your library. After a successful connection, LotsOfMedia saves the Plex server’s name, ID, address and any Plex token on your Apple TV so it can reconnect.</p>
+    <p>See <a href="https://tailscale.com/privacy-policy">Tailscale’s privacy policy</a> for how it handles your information. A network administrator can <a href="https://tailscale.com/docs/features/oauth-clients">revoke the OAuth client</a> in Tailscale’s admin console.</p>
   </section>
 
   <section id="device">
@@ -141,7 +155,7 @@ footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-fa
       <li>No LotsOfMedia account and no LotsOfMedia server.</li>
       <li>No analytics, crash reporting, or usage-tracking code of any kind.</li>
       <li>No advertising identifiers, ad networks, or cross-app tracking.</li>
-      <li>No device location, contacts, or health data.</li>
+      <li>The app does not request your device’s location, contacts or health data. Apple TV weather uses the place you choose.</li>
     </ul>
   </section>
 
@@ -176,7 +190,8 @@ footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-fa
     <div class="sec-head"><span class="sec-num">§07</span><h2>Your controls</h2></div>
     <ul>
       <li><strong>Remove downloads</strong> one at a time, or all at once in Settings.</li>
-      <li><strong>Sign out</strong> in Settings, which removes your Plex sign-in from this device.</li>
+      <li><strong>Sign out of Plex</strong> in Settings to remove your Plex sign-in. On Apple TV this also clears your saved Plex servers, including their Tailscale addresses. It leaves your Jellyfin connections and the app identifier in place.</li>
+      <li><strong>Remove a manually added Plex server</strong> on Apple TV by pressing and holding its name in Settings and choosing <em>Remove</em>.</li>
       <li><strong>Removing the app</strong> removes its app container and downloads. Keychain items and files you exported may persist. Sign out before removing the app to remove the associated sign-in.</li>
       <li>What your Plex server keeps (such as watch history) is managed in Plex, under your Plex account.</li>
     </ul>
@@ -184,7 +199,8 @@ footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-fa
 
   <section id="security">
     <div class="sec-head"><span class="sec-num">§08</span><h2>Security</h2></div>
-    <p>Connections to plex.tv use HTTPS. Connections to your server use HTTPS when your server offers it, which Plex servers normally do. Sign-in tokens are saved in the device's Keychain on Apple platforms or in the channel's local registry on Roku.</p>
+    <p>LotsOfMedia uses HTTPS for plex.tv and the Tailscale device list. Connections to your media server can use HTTPS or HTTP. HTTP alone leaves tokens and media unencrypted in transit. If you use HTTP over Tailscale, keep Tailscale connected on both devices so the traffic travels through its encrypted tunnel.</p>
+    <p>LotsOfMedia stores media server sign-in tokens in the Keychain on Apple devices or in the channel’s local registry on Roku.</p>
   </section>
 
   <section id="built-with-ai">
@@ -205,12 +221,12 @@ footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-fa
   <section id="contact">
     <div class="sec-head"><span class="sec-num">§12</span><h2>Contact</h2></div>
     <p>These public pages are hosted by GitHub. If you email support, the developer receives your email address and the information you choose to share. Questions about this policy can be sent to <a href="mailto:LotsOfMedia@jwalter.net">LotsOfMedia@jwalter.net</a>.</p>
-    <div class="note"><strong>Plex</strong> is a trademark of Plex, Inc. LotsOfMedia is independently developed and has no affiliation with or endorsement from Plex, Inc. or the Jellyfin Project.</div>
+    <div class="note"><strong>Plex</strong> is a trademark of Plex, Inc. LotsOfMedia is independently developed and has no affiliation with or endorsement from Plex, Inc., the Jellyfin Project or Tailscale.</div>
   </section>
 
   <footer>
     <span>LotsOfMedia · net.jwalter.LotsOfMedia</span>
-    <span>Last updated November 29, 2026 · <a href="support.html">Support</a></span>
+    <span>Last updated December 11, 2026 · <a href="support.html">Support</a></span>
   </footer>
 </div>
 </body></html>
