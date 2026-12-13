@@ -14,7 +14,7 @@ struct RootView: View {
             if app.needsOnboarding && !app.browsingDownloadsOnly {
                 SignInView()
             } else {
-                MainTabView().id("\(app.currentUserID ?? "")-\(app.selectedServerID ?? "")")
+                MainTabView().id("\(app.mediaOwnerID ?? "")-\(app.selectedServerID ?? "")")
             }
         }
         .sheet(item: Binding(get: { app.downloadPreview }, set: { app.downloadPreview = $0 })) { item in
@@ -31,16 +31,17 @@ struct RootView: View {
         .onContinueUserActivity(CSSearchableItemActionType) { activity in
             if let id = SpotlightIndex.downloadID(from: activity) { IntentRouter.shared.pending = .openDownload(id) }
         }
-        .task(id: IntentRouter.shared.pending) {
-            guard let action = IntentRouter.shared.pending else { return }
-            IntentRouter.shared.pending = nil
+        .task(id: IntentRouter.shared.generation) {
+            let router = IntentRouter.shared, generation = router.generation
+            guard let action = router.pending else { return }
             await perform(action)
+            if !Task.isCancelled, router.generation == generation { router.pending = nil }
         }
         .alert("Couldn't Complete Action", isPresented: Binding(get: { app.actionError != nil || downloads.actionError != nil }, set: { if !$0 { app.actionError = nil; downloads.actionError = nil } })) {
             Button("OK") { app.actionError = nil; downloads.actionError = nil }
         } message: { Text(app.actionError ?? downloads.actionError ?? "") }
         .alert("Plex Sign-In Expired", isPresented: Binding(get: { app.signInExpired }, set: { app.signInExpired = $0 })) {
-            Button("Sign In Again") { app.signInExpired = false; app.signOut() }
+            Button("Sign In Again") { app.signInExpired = false; app.switchAccount() }
             Button("Not Now", role: .cancel) {}
         } message: {
             Text("Plex no longer accepts this device's sign-in, so your servers can't be reached. Your downloads stay on this iPhone.")
@@ -51,38 +52,43 @@ struct RootView: View {
     /// (switching to it if it's another of yours; a link for a server you don't have is ignored).
     private func open(_ url: URL) async {
         guard let link = TopShelfSnapshot.parse(url) else { return }
+        if let user = link.user, let server = link.server,
+           user != DownloadRecord.playbackUserID(serverID: server, plexUserID: app.currentUserID) { return }
         if let wanted = link.server, wanted != app.selectedServerID {
             guard app.servers.contains(where: { $0.id == wanted }) else { return }
             app.select(serverID: wanted)
             await app.connect()
         }
         guard let api = await connectedAPI(), link.server == nil || api.serverID == link.server,
-              let item = try? await api.metadata(link.key) else { return }
+              let item = try? await api.metadata(link.key), !Task.isCancelled, app.selectedServerID == api.serverID, ServerDirectory.shared.authorizes(api) else { return }
         if item.isPlayableVideo { app.play(item) }
     }
 
     /// The live connection, waiting up to 10 seconds for one that's under way (just launched).
     private func connectedAPI() async -> PlexServerAPI? {
         for _ in 0..<20 where app.api == nil || app.status == .connecting { try? await Task.sleep(for: .milliseconds(500)) }
-        return app.api
+        return Task.isCancelled ? nil : app.api
     }
 
     private func perform(_ action: IntentRouter.Action) async {
         switch action {
         case .resume:
-            if let first = TopShelfSnapshot.load()?.items.first {
-                await open(TopShelfSnapshot.link("play", first.ratingKey, server: TopShelfSnapshot.load()?.serverID))
+            if let snapshot = TopShelfSnapshot.load(), let first = snapshot.items.first {
+                await open(TopShelfSnapshot.link("play", first.ratingKey, server: snapshot.serverID, user: snapshot.userID))
             } else if let api = await connectedAPI(), let item = try? await api.continueWatching().first(where: \.isPlayableVideo) {
+                guard !Task.isCancelled, api.serverID == app.selectedServerID, ServerDirectory.shared.authorizes(api) else { return }
                 app.play(item)
             }
         case .playShow(let name):
             guard let api = await connectedAPI() else { app.actionError = "Connect to your server to play a show."; return }
             let shows = ((try? await api.search(name)) ?? []).flatMap(\.metadata).filter { $0.kind == .show }
+            guard !Task.isCancelled, api.serverID == app.selectedServerID, ServerDirectory.shared.authorizes(api) else { return }
             guard let show = shows.first(where: { $0.title.localizedCaseInsensitiveCompare(name) == .orderedSame }) ?? shows.first else {
                 app.actionError = "Couldn't find a show called “\(name)”."
                 return
             }
             let episodes = (try? await api.allLeaves(show.ratingKey)) ?? []
+            guard !Task.isCancelled, api.serverID == app.selectedServerID, ServerDirectory.shared.authorizes(api) else { return }
             if let next = episodes.first(where: { $0.progress != nil }) ?? episodes.first(where: { ($0.viewCount ?? 0) == 0 }) ?? episodes.first {
                 app.play(next)
             }
@@ -115,13 +121,17 @@ struct MainTabView: View {
             // Give navigation containers their own bounds below the mode switch.
             // An outer safe-area inset can let native navigation bars extend behind it.
             ZStack {
-                ForEach(MediaMode.allCases) { mode in
-                    if visited.contains(mode) || app.mediaMode == mode {
-                        ModeShell(mode: mode)
-                            .environment(\.mediaMode, mode)
-                            .opacity(app.mediaMode == mode ? 1 : 0)
-                            .allowsHitTesting(app.mediaMode == mode)
-                            .accessibilityHidden(app.mediaMode != mode)
+                if sizeClass == .regular {
+                    ModeShell(mode: app.mediaMode)
+                } else {
+                    ForEach(MediaMode.allCases) { mode in
+                        if visited.contains(mode) || app.mediaMode == mode {
+                            ModeShell(mode: mode)
+                                .environment(\.mediaMode, mode)
+                                .opacity(app.mediaMode == mode ? 1 : 0)
+                                .allowsHitTesting(app.mediaMode == mode)
+                                .accessibilityHidden(app.mediaMode != mode)
+                        }
                     }
                 }
             }
@@ -174,7 +184,12 @@ private struct ModeShell: View {
     @Environment(LiveTVStore.self) private var live
     @Environment(\.horizontalSizeClass) private var sizeClass
     let mode: MediaMode
-    @State private var visitedTabs: Set<AppState.Tab> = [.home]
+    private struct Page: Hashable {
+        let mode: MediaMode
+        let tab: AppState.Tab
+    }
+    @State private var paths: [Page: NavigationPath] = [:]
+    @Environment(\.dynamicTypeSize) private var textSize
     @State private var columns: NavigationSplitViewVisibility = .all
     private var selection: AppState.Tab { app.tab(for: mode) }
     private var tabs: [AppState.Tab] {
@@ -188,26 +203,27 @@ private struct ModeShell: View {
                         MediaModePicker().listRowBackground(Color.clear)
                         ForEach(tabs, id: \.self) { tab in
                             Button { app.selectTab(tab, for: mode) } label: {
-                                Label(title(tab), systemImage: icon(tab)).frame(maxWidth: .infinity, alignment: .leading)
+                                HStack(spacing: 12) {
+                                    if !textSize.isAccessibilitySize {
+                                        Image(systemName: icon(tab)).frame(width: 28).accessibilityHidden(true)
+                                    }
+                                    Text(title(tab)).foregroundStyle(.primary)
+                                        .lineLimit(1).minimumScaleFactor(0.6).layoutPriority(1)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                             }
+                            .accessibilityIdentifier("sidebar-\(tab)")
                             .listRowBackground(selection == tab ? Cinema.accent.opacity(0.18) : Color.clear)
                             .accessibilityAddTraits(selection == tab ? .isSelected : [])
                         }
                     }
                     // The picker below the title is the mode switch; the title is the app's name.
                     .pageTitle("LotsOfMedia")
-                    .navigationSplitViewColumnWidth(min: 210, ideal: 240, max: 280)
+                    .navigationSplitViewColumnWidth(min: textSize.isAccessibilitySize ? 285 : 245, ideal: textSize.isAccessibilitySize ? 330 : 260, max: 370)
                 } detail: {
-                    ZStack {
-                        ForEach(tabs, id: \.self) { tab in
-                            if visitedTabs.contains(tab) || selection == tab {
-                                stack(tab)
-                                    .opacity(selection == tab ? 1 : 0)
-                                    .allowsHitTesting(selection == tab)
-                                    .accessibilityHidden(selection != tab)
-                            }
-                        }
-                    }
+                    // Only the selected detail contributes toolbar items. Keep its siblings' paths independently.
+                    stack(selection).id(Page(mode: mode, tab: selection))
                     // iPad: one mini player under every tab (pages inside the split view don't show their own).
                     .environment(\.miniPlayerInTabBar, true)
                     // While the sidebar (and its picker) is showing, pages don't repeat the switch.
@@ -223,11 +239,11 @@ private struct ModeShell: View {
                 .modifier(TabBarPlayerModifier(mode: mode))
             }
         }
-        .onChange(of: selection) { old, new in visitedTabs.formUnion([old, new]) }
         .onChange(of: live.isAvailable) { if !live.isAvailable && selection == .live { app.selectTab(.home, for: mode) } }
     }
     private func stack(_ tab: AppState.Tab) -> some View {
-        NavigationStack {
+        let page = Page(mode: mode, tab: tab)
+        return NavigationStack(path: Binding(get: { paths[page] ?? NavigationPath() }, set: { paths[page] = $0 })) {
             Group {
                 switch tab {
                 case .home:
@@ -591,8 +607,12 @@ struct JellyfinSignInView: View {
                                     .frame(maxWidth: .infinity)
                                     .textSelection(.enabled)
                                 HStack { ProgressView(); Text("Waiting for approval…").foregroundStyle(.secondary) }
+                                Button("Cancel Quick Connect") { pollTask?.cancel(); self.quickConnect = nil }
                             } else {
-                                Button("Use Quick Connect") { Task { await startQuickConnect() } }
+                                Button("Use Quick Connect") {
+                                    pollTask?.cancel()
+                                    pollTask = Task { await startQuickConnect() }
+                                }.disabled(working)
                             }
                         } header: {
                             Text("Quick Connect")
@@ -639,6 +659,8 @@ struct JellyfinSignInView: View {
         working = true
         error = nil
         defer { working = false }
+        pollTask?.cancel()
+        quickConnect = nil
         do {
             await finish(try await JellyfinAuth.signIn(server, username: username, password: password))
         } catch {
@@ -651,18 +673,26 @@ struct JellyfinSignInView: View {
         error = nil
         do {
             let qc = try await JellyfinAuth.startQuickConnect(server)
+            try Task.checkCancellation()
             quickConnect = qc
-            pollTask = Task {
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(3))
-                    if await JellyfinAuth.checkQuickConnect(server, qc) {
-                        do { await finish(try await JellyfinAuth.signIn(server, quickConnect: qc)) } catch { self.error = error.localizedDescription }
-                        return
-                    }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(120))
+            while ContinuousClock.now < deadline {
+                try await Task.sleep(for: .seconds(3))
+                if try await JellyfinAuth.checkQuickConnect(server, qc) {
+                    let login = try await JellyfinAuth.signIn(server, quickConnect: qc)
+                    try Task.checkCancellation()
+                    pollTask = nil
+                    await finish(login)
+                    return
                 }
             }
+            guard !Task.isCancelled else { return }
+            quickConnect = nil
+            error = "That code expired. Use Quick Connect again for a new code."
         } catch {
-            self.error = error.localizedDescription
+            guard !Task.isCancelled else { return }
+            quickConnect = nil
+            self.error = "Quick Connect ended. " + error.localizedDescription
         }
     }
 

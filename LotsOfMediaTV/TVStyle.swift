@@ -243,8 +243,8 @@ enum TVTabBarFocusWatcher {
     static func start() {
         guard observer == nil else { return }
         observer = NotificationCenter.default.addObserver(forName: UIFocusSystem.didUpdateNotification, object: nil, queue: .main) { note in
-            guard let context = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext else { return }
             MainActor.assumeIsolated {
+                guard let context = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext else { return }
                 if isInTabBar(context.nextFocusedItem), !isInTabBar(context.previouslyFocusedItem) {
                     NotificationCenter.default.post(name: .tvFocusEnteredTabBar, object: nil)
                 }

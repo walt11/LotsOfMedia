@@ -152,3 +152,49 @@ final class LivePlayPauseUITests: XCTestCase {
         sleep(6)
     }
 }
+
+/// The sample uses no network, account, or Tailscale credentials.
+final class TVServerPickerUITests: XCTestCase {
+    private func capture(_ name: String) {
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
+    func testRefreshCanPopulateEmptyDeviceList() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-tvServerPickerSample", "-tvServerPickerEmpty"]
+        app.launch()
+        XCTAssertTrue(app.staticTexts["No matching servers found"].waitForExistence(timeout: 10))
+        let refresh = app.buttons["plex-refresh"]
+        guard refresh.hasFocus else { return XCTFail("Refresh must be reachable without a result") }
+        capture("No matches")
+        XCUIRemote.shared.press(.select)
+        XCTAssertTrue(app.buttons["tailscale-server-sample"].waitForExistence(timeout: 5))
+    }
+
+    func testRemoteCanChooseDiscoveredNASAndOpenReadOnlyDirectory() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-tvServerPickerSample"]
+        app.launch()
+        let server = app.buttons["tailscale-server-sample"]
+        XCTAssertTrue(server.waitForExistence(timeout: 10))
+        let remote = XCUIRemote.shared
+        if !server.hasFocus { remote.press(.right) }
+        sleep(1)
+        capture("Tailscale results")
+        guard server.hasFocus else { return XCTFail("The discovered server should be reachable from Refresh") }
+        remote.press(.select)
+        XCTAssertTrue(app.staticTexts["Sample server selected."].waitForExistence(timeout: 4))
+        remote.press(.down)
+        sleep(1)
+        guard app.buttons["tailscale-list"].hasFocus else { return XCTFail("The device list should follow the server") }
+        remote.press(.select)
+        XCTAssertTrue(app.staticTexts["Tailscale Device List"].waitForExistence(timeout: 4))
+        sleep(1)
+        capture("Optional device list")
+        remote.press(.menu)
+        XCTAssertTrue(server.waitForExistence(timeout: 5))
+    }
+}

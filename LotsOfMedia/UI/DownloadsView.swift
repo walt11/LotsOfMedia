@@ -56,6 +56,9 @@ struct DownloadsView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 26) {
+                if !downloads.indexReadable {
+                    DownloadRecoveryNotice().padding(.horizontal)
+                }
                 if modeRecords.isEmpty {
                     // Nothing at all: just the explanation, not an empty Ready/In Progress switch.
                     VStack(spacing: 16) {
@@ -68,6 +71,16 @@ struct DownloadsView: View {
                     .padding(.top, 60)
                 } else {
                 OfflineReadinessCard(records: modeRecords, music: mediaMode == .music, userID: downloads.activeUserID)
+                NavigationLink {
+                    TravelReadinessView(music: mediaMode == .music)
+                } label: {
+                    HStack {
+                        Label("Check Offline Files", systemImage: "checklist")
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption.bold())
+                    }.padding(14).background(Cinema.surface, in: RoundedRectangle(cornerRadius: 14))
+                }
+                .padding(.horizontal)
                 if !completed.isEmpty {
                     StorageSummaryCard(movies: bytes(movies), tv: bytes(showGroups.flatMap(\.1)),
                                        music: bytes(musicGroups.flatMap(\.1)))
@@ -563,11 +576,15 @@ struct OfflinePlaylistView: View {
         if let c = downloads.collections.first(where: { $0.id == collectionID }) {
             let recs = downloads.records(in: c)
             OfflineCollectionPage(title: c.title, subtitle: "Downloaded playlist", records: recs, menu: {
+                Toggle("Travel Mode · Local Files Only", isOn: Binding(get: { c.localFilesOnly == true }, set: {
+                    downloads.setTravelMode(c.id, enabled: $0)
+                }))
                 Section("Keep Updated") { PlaylistUpdateToggles(collection: c) }
                 Button(role: .destructive) {
                     pendingRemoval = .init(title: c.title, recordIDs: c.itemIDs, collectionID: c.id)
                 } label: { Label("Remove Download", systemImage: "trash") }
-            }, footer: c.lastSynced.map { "New songs checked \($0.formatted(.relative(presentation: .named)))." })
+            }, footer: c.lastSynced.map { "Playlist checked \($0.formatted(.relative(presentation: .named)))." },
+                                  localFilesOnly: c.localFilesOnly == true)
             .removalConfirmation($pendingRemoval)
         } else {
             EmptyStateView(title: "Playlist Removed", systemImage: "music.note.list")
@@ -586,14 +603,15 @@ struct OfflineCollectionPage<Menu: View>: View {
     let records: [DownloadRecord]
     @ViewBuilder let menu: Menu
     var footer: String? = nil
+    var localFilesOnly = false
     @State private var shuffleOn = false
     @State private var backdrop: Color = Cinema.surface
     @State private var headerVisible = true
 
     private var ready: [DownloadRecord] { records.filter { $0.state == .completed } }
     private var isPlayingHere: Bool {
-        guard audio.isPlaying, let key = audio.current?.track.ratingKey else { return false }
-        return ready.contains { $0.metadata.ratingKey == key }
+        guard audio.isPlaying, let current = audio.current else { return false }
+        return ready.contains { $0.serverID == current.serverID && $0.metadata.ratingKey == current.track.ratingKey }
     }
 
     var body: some View {
@@ -610,6 +628,10 @@ struct OfflineCollectionPage<Menu: View>: View {
                     Image(systemName: "arrow.down.circle.fill").foregroundStyle(Cinema.accent)
                     Text(details).font(.subheadline).foregroundStyle(.secondary)
                 }
+                if localFilesOnly {
+                    Label("Travel Mode · Local files only", systemImage: "airplane")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
                 MusicActionRow(shuffleOn: $shuffleOn, isPlaying: isPlayingHere, playOrPause: playOrPause, canPlay: !ready.isEmpty) {
                     SwiftUI.Menu { menu } label: { MusicRowIcon(systemName: "ellipsis") }
                         .accessibilityLabel("More")
@@ -618,9 +640,9 @@ struct OfflineCollectionPage<Menu: View>: View {
             .listRowSeparator(.hidden).listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
 
-            ForEach(records) { rec in
+            ForEach(Array(records.enumerated()), id: \.offset) { _, rec in
                 Group {
-                    if rec.state == .completed { OfflineTrackRow(record: rec, siblings: ready) }
+                    if rec.state == .completed { OfflineTrackRow(record: rec, siblings: ready, localFilesOnly: localFilesOnly) }
                     else { DownloadRow(record: rec) }
                 }
                 .listRowSeparator(.hidden).listRowBackground(Color.clear)
@@ -659,8 +681,8 @@ struct OfflineCollectionPage<Menu: View>: View {
     private func playOrPause() {
         if isPlayingHere { audio.pause(); return }
         guard let first = ready.first else { return }
-        if ready.allSatisfy(\.isAudio) { audio.play(downloads: ready, shuffle: shuffleOn) }
-        else { app.playAll(ready.map(\.metadata), serverID: first.serverID, shuffle: shuffleOn) }
+        if ready.allSatisfy(\.isAudio) { audio.play(downloads: ready, shuffle: shuffleOn, localFilesOnly: localFilesOnly) }
+        else { app.playAll(ready.map(\.playbackMetadata), serverID: first.serverID, shuffle: shuffleOn, localFilesOnly: localFilesOnly) }
     }
 
     private func loadBackdrop() {
@@ -737,6 +759,7 @@ struct OfflineTrackRow: View {
     @Environment(AudioPlayer.self) private var audio
     let record: DownloadRecord
     var siblings: [DownloadRecord] = []
+    var localFilesOnly = false
     /// Shown when results come from more than one server, so identical titles can be told apart.
     var serverName: String? = nil
 
@@ -766,7 +789,7 @@ struct OfflineTrackRow: View {
             .buttonStyle(.plain)
             Menu {
                 if record.isAudio {
-                    Button { app.addToQueue(m, next: true, serverID: record.serverID) } label: { Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") }
+                    Button { audio.playNext(m, serverID: record.serverID, localFilesOnly: localFilesOnly) } label: { Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") }
                 }
                 Button(role: .destructive) { downloads.delete(record.id) } label: { Label("Remove Download", systemImage: "trash") }
             } label: {
@@ -784,9 +807,9 @@ struct OfflineTrackRow: View {
     private func play() {
         if record.isAudio {
             let list = siblings.isEmpty ? [record] : siblings
-            audio.play(downloads: list, startAt: list.firstIndex(of: record) ?? 0)
+            audio.play(downloads: list, startAt: list.firstIndex(of: record) ?? 0, localFilesOnly: localFilesOnly)
         } else {
-            app.play(record.playbackMetadata, serverID: record.serverID)
+            app.play(record.playbackMetadata, serverID: record.serverID, localFilesOnly: localFilesOnly)
         }
     }
 }
@@ -1248,7 +1271,7 @@ struct SettingsView: View {
                 VStack(spacing: 6) {
                     Text("LotsOfMedia \(PlexClient.version) · Client ID \(PlexClient.identifier.prefix(8))")
                     Text("© 2026 John Walter. All rights reserved.")
-                    Text("Plex is a trademark of Plex, Inc. This app is not affiliated with or endorsed by Plex.")
+                    Text("Plex is a trademark of Plex, Inc. LotsOfMedia is independently developed and has no affiliation with or endorsement from Plex, Inc. or the Jellyfin Project.")
                         .font(.caption2)
                 }
                 .frame(maxWidth: .infinity)
@@ -1286,7 +1309,7 @@ struct NowPlayingView: View {
     @State private var showDevices = false
     @State private var showQueue = false
     @State private var showInfo = false
-    @State private var addingToPlaylist = false
+    @State private var addingToPlaylist: AudioPlayer.Entry?
     @State private var showLyrics = false
     @Environment(AppState.self) private var app
 
@@ -1324,7 +1347,10 @@ struct NowPlayingView: View {
         .sheet(isPresented: $showQueue) { AudioQueueView() }
         .sheet(isPresented: $showLyrics) { LyricsView() }
         .sheet(isPresented: $showInfo) { PlaybackInfoView(source: .music) }
-        .sheet(isPresented: $addingToPlaylist) { if let track = player.current?.track { AddToPlaylistView(item: track) } }
+        .sheet(item: $addingToPlaylist) { entry in
+            AddToPlaylistView(item: entry.track, source: entry)
+                .environment(\.mediaMode, .music)
+        }
         .sheet(isPresented: $showDevices) { if let entry = player.current { HandoffView(item: entry.track, serverID: entry.serverID, player: player.playbackPlayer) } }
         .presentationDragIndicator(.hidden)
         .presentationBackground(Cinema.background)
@@ -1359,9 +1385,12 @@ struct NowPlayingView: View {
                     .font(.body).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if let track = player.current?.track {
-                let fav = MediaPreferences.shared.isFavorite(track, scope: app.preferenceScope)
-                Button { MediaPreferences.shared.toggle(track, scope: app.preferenceScope) } label: {
+            if let entry = player.current, entry.isCurrentOwner {
+                let fav = MediaPreferences.shared.isFavorite(entry.track, scope: entry.scope)
+                Button {
+                    guard player.current == entry, entry.isCurrentOwner else { return }
+                    MediaPreferences.shared.toggle(entry.track, scope: entry.scope)
+                } label: {
                     Image(systemName: fav ? "heart.fill" : "heart").font(.title2)
                         .foregroundStyle(fav ? Cinema.accent : .white.opacity(0.8))
                 }
@@ -1461,10 +1490,10 @@ struct NowPlayingView: View {
             }
             Spacer()
             Menu {
-                Button { addingToPlaylist = true } label: { Label("Add to Playlist", systemImage: "text.badge.plus") }
-                    .disabled(!app.isOnline || player.current == nil)
-                if let track = player.current?.track, app.isOnline {
-                    Button { Task { await app.startRadio(from: track) } } label: { Label("Start Radio", systemImage: "dot.radiowaves.left.and.right") }
+                Button { addingToPlaylist = player.current } label: { Label("Add to Playlist", systemImage: "text.badge.plus") }
+                    .disabled(!NetworkMonitor.shared.isConnected || player.current?.authorizedAPI == nil)
+                if let entry = player.current, entry.authorizedAPI != nil, NetworkMonitor.shared.isConnected {
+                    Button { Task { await app.startRadio(from: entry.track, source: entry) } } label: { Label("Start Radio", systemImage: "dot.radiowaves.left.and.right") }
                 }
                 SleepTimerMenu(player: player.playbackPlayer, endLabel: "End of Current Song")
                 Button { showInfo = true } label: { Label("Playback Info", systemImage: "info.circle") }
@@ -1549,8 +1578,8 @@ struct AudioQueueView: View {
     }
 }
 
-struct VideoQueueView: View {
-    @ObservedObject var playback: VideoPlaybackController
+struct VideoQueueView<Player: VideoQueueing & ObservableObject>: View {
+    @ObservedObject var playback: Player
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {

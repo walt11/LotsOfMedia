@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import UIKit
+import AVFoundation
 import BackgroundTasks
 
 /// Offline download engine.
@@ -61,6 +62,7 @@ final class DownloadManager {
     var allowCellular: Bool = UserDefaults.standard.object(forKey: "downloads.allowCellular") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(allowCellular, forKey: "downloads.allowCellular")
+            refreshArtworkPolicy()
             restartAllTasks()
         }
     }
@@ -122,11 +124,11 @@ final class DownloadManager {
     func removeExpiredWatched(now: Date = Date()) {
         guard removeWatchedAfterDays > 0 else { return }
         let cutoff = now.addingTimeInterval(-Double(removeWatchedAfterDays) * 86_400)
-        let inPlaylists = Set(collections.flatMap(\.itemIDs))
+        let inPlaylists = Set(collections.flatMap(\.itemIDs) + records.compactMap(\.replacementFor))
         let expired = records.filter { r in
             guard r.state == .completed, !r.isAudio, !r.hasPendingProgress, isFullyWatched(r), !inPlaylists.contains(r.id) else { return false }
-            let watchedAt = r.metadata.lastViewedAt.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? r.completedAt ?? now
-            return watchedAt < cutoff
+            guard let watchedAt = r.progress(for: activeUserID)?.watchedAt, watchedAt > 0 else { return false }
+            return Date(timeIntervalSince1970: TimeInterval(watchedAt)) < cutoff
         }
         deleteMany(expired.map(\.id))
     }
@@ -153,7 +155,7 @@ final class DownloadManager {
     @ObservationIgnored private var reconciled = false
     @ObservationIgnored private var started = false
     /// False when the saved index existed but couldn't be read; saving then would erase it.
-    @ObservationIgnored private var indexReadable = true
+    private(set) var indexReadable = true
     /// Failed assembly attempts by record, so a persistent failure backs off instead of looping.
     @ObservationIgnored private var assemblyFailures: [String: Int] = [:]
     @ObservationIgnored private var saveScheduled = false
@@ -166,7 +168,7 @@ final class DownloadManager {
     @ObservationIgnored private var hasActiveWork = false
     /// Observable flag for UI that only cares whether anything is in progress.
     private(set) var hasActiveDownloads = false
-    @ObservationIgnored private var bulkUpdate = false
+    @ObservationIgnored private var playlistChecks: [String: UUID] = [:]
     /// Last observed byte count per live task, for stall detection.
     @ObservationIgnored private var activity: [Int: (bytes: Int64, at: Date)] = [:]
     @ObservationIgnored private var lastWatchdog = Date.distantPast
@@ -347,7 +349,10 @@ final class DownloadManager {
                   let i = index(of: tag.recordID),
                   records[i].state == .downloading,
                   let seg = records[i].segments.first(where: { $0.index == tag.index }),
-                  !seg.done, seg.start == tag.start, seg.end == tag.end
+                  !seg.done, seg.start == tag.start, seg.end == tag.end, transfersAllowed,
+                  let api = ServerDirectory.shared.api(for: records[i].serverID), let url = sourceURL(records[i], api: api),
+                  tag.resumeKey == SegmentTaskTag.fingerprint(url: url, token: api.token, mediaID: records[i].mediaID,
+                                                           total: tag.total, cellular: allowCellular)
             else {
                 task.cancel()
                 continue
@@ -356,7 +361,7 @@ final class DownloadManager {
             if task.state == .suspended { task.resume() }
         }
         // Anything interrupted mid-assembly continues where it left off.
-        for r in records where r.state == .assembling { startAssembly(r.id) }
+        for r in records where indexReadable && r.state == .assembling { startAssembly(r.id) }
         reconciled = true
         pump()
     }
@@ -448,6 +453,7 @@ final class DownloadManager {
 
     /// `batchTitle`: name for a group download (playlist, season…), announced once when all finish.
     func enqueue(_ items: [PlexMetadata], serverID: String, quality: DownloadQuality? = nil, batchTitle: String? = nil, forceConversion: Bool = false) {
+        guard indexReadable else { actionError = "Repair the download index before adding new items."; return }
         let leaves = items.filter { $0.isLeaf && $0.kind != .photo }
         let batchID = batchTitle != nil && leaves.count > 1 ? UUID().uuidString : nil
         var newRecords: [DownloadRecord] = []
@@ -471,6 +477,7 @@ final class DownloadManager {
         // One append: adding a 500-song playlist publishes `records` once, not 500 times.
         records.append(contentsOf: newRecords)
         newRecords.forEach(saveArtwork)
+        pumpArtwork()
         saveNow(); pump(); Haptics.success()
     }
 
@@ -498,6 +505,7 @@ final class DownloadManager {
     /// Download a whole playlist and remember it as one unit.
     func downloadPlaylist(ratingKey: String, title: String, thumb: String?, items: [PlexMetadata],
                           serverID: String, quality: DownloadQuality? = nil) {
+        guard indexReadable else { actionError = "Repair the download index first."; return }
         let leaves = items.filter { $0.isPlayableVideo || $0.kind == .track }
         let ids = leaves.map { DownloadRecord.makeID(serverID: serverID, ratingKey: $0.ratingKey) }
         let audio = !leaves.isEmpty && leaves.allSatisfy { $0.kind == .track }
@@ -505,10 +513,12 @@ final class DownloadManager {
                                    serverID: serverID, ratingKey: ratingKey, title: title, thumb: thumb,
                                    playlistType: audio ? "audio" : "video", itemIDs: ids)
         var updated = c
+        updated.syncOwnerKey = collectionOwner(serverID)
         if let i = collections.firstIndex(where: { $0.id == c.id }) {
             // Re-downloading keeps the playlist's update preferences.
             updated.autoDownloadNew = collections[i].autoDownloadNew
             updated.removeMissing = collections[i].removeMissing
+            updated.localFilesOnly = collections[i].localFilesOnly
             collections[i] = updated
         } else { collections.append(updated) }
         saveCollections()
@@ -516,30 +526,66 @@ final class DownloadManager {
     }
 
     func setPlaylistUpdates(_ id: String, autoDownloadNew: Bool? = nil, removeMissing: Bool? = nil) {
-        guard let i = collections.firstIndex(where: { $0.id == id }) else { return }
+        guard indexReadable, let i = collections.firstIndex(where: { $0.id == id }) else { return }
         if let autoDownloadNew { collections[i].autoDownloadNew = autoDownloadNew }
         if let removeMissing { collections[i].removeMissing = removeMissing }
         saveCollections()
         Task { await syncPlaylistDownloads(only: id) }
     }
 
+    func collectionOwner(_ server: String) -> String {
+        DownloadRecord.progressKey(DownloadRecord.playbackUserID(serverID: server, plexUserID: activeUserID))
+    }
+
+    func setTravelMode(_ id: String, enabled: Bool) {
+        guard let i = collections.firstIndex(where: { $0.id == id }) else { return }
+        collections[i].localFilesOnly = enabled
+        saveCollections()
+    }
+
     /// Brings downloaded playlists in line with the server: downloads new items
     /// and/or removes ones taken off the playlist, per each playlist's settings.
-    func syncPlaylistDownloads(only id: String? = nil) async {
+    func syncPlaylistDownloads(only id: String? = nil, repair: Bool = false) async {
         guard NetworkMonitor.shared.isConnected, !LibraryCache.isOffline else { return }
-        for c in collections where c.keepsUpdated && (id == nil || c.id == id) {
+        guard indexReadable else { return }
+        for c in collections where (c.keepsUpdated || repair) && (id == nil || c.id == id) {
+            let owner = collectionOwner(c.serverID)
+            guard c.syncOwnerKey == nil || c.syncOwnerKey == owner else { continue }
+            let check = UUID()
+            playlistChecks[c.id] = check
+            defer { if playlistChecks[c.id] == check { playlistChecks[c.id] = nil } }
             guard let api = ServerDirectory.shared.api(for: c.serverID),
                   let items = try? await LibraryCache.$requireFresh.withValue(true, operation: { try await api.playlistItems(c.ratingKey) }),
-                  ServerDirectory.shared.authorizes(api),
-                  let i = collections.firstIndex(where: { $0.id == c.id }) else { continue }
-            let leaves = items.filter { $0.isPlayableVideo || $0.kind == .track }
-            let usedElsewhere = Set(collections.filter { $0.id != c.id }.flatMap(\.itemIDs))
+                  !Task.isCancelled, playlistChecks[c.id] == check,
+                  ServerDirectory.shared.authorizes(api), collectionOwner(c.serverID) == owner,
+                  let i = collections.firstIndex(where: { $0.id == c.id && $0.createdAt == c.createdAt }) else { continue }
+            let leaves = items.filter { ($0.isPlayableVideo || $0.kind == .track) && !$0.ratingKey.isEmpty }
+            guard leaves.count == items.count else { continue }
+            // An old unowned snapshot may belong to another profile. Never remove
+            // files based on it. Protect pending progress across all owners.
+            var usedElsewhere = Set(collections.filter { $0.id != c.id }.flatMap(\.itemIDs))
+            usedElsewhere.formUnion(records.filter(\.hasPendingProgress).map(\.id))
+            if c.syncOwnerKey == nil { usedElsewhere.formUnion(c.itemIDs) }
             let plan = PlaylistSyncPlan.make(collection: collections[i], serverKeys: leaves.map(\.ratingKey), usedElsewhere: usedElsewhere)
-            collections[i].itemIDs = plan.order
+            collections[i].syncOwnerKey = owner
+            collections[i].lastCompleteCount = Set(leaves.map(\.ratingKey)).count
+            var seen = Set<String>()
+            let serverIDs = leaves.map { DownloadRecord.makeID(serverID: c.serverID, ratingKey: $0.ratingKey) }
+            collections[i].itemIDs = repair ? (serverIDs + c.itemIDs).filter { seen.insert($0).inserted } : plan.order
             collections[i].lastSynced = Date()
             saveCollections()
-            if !plan.toRemove.isEmpty { deleteMany(plan.toRemove) }
-            let add = Set(plan.toDownload)
+            if !repair, !plan.toRemove.isEmpty { deleteMany(plan.toRemove) }
+            var add = Set(plan.toDownload)
+            if repair {
+                for item in leaves {
+                    guard let rec = record(serverID: c.serverID, ratingKey: item.ratingKey) else {
+                        add.insert(item.ratingKey)
+                        continue
+                    }
+                    if rec.state == .completed && !DownloadStore.fileIsComplete(rec) { repairFile(rec.id) }
+                    else if rec.state == .failed || rec.state == .paused { resume(rec.id) }
+                }
+            }
             if !add.isEmpty {
                 enqueue(leaves.filter { add.contains($0.ratingKey) }, serverID: c.serverID, batchTitle: c.title)
             }
@@ -553,7 +599,7 @@ final class DownloadManager {
     /// Remove a downloaded playlist. Items that another downloaded playlist
     /// also contains are kept.
     func removeCollection(_ id: String) {
-        guard let c = collections.first(where: { $0.id == id }) else { return }
+        guard indexReadable, let c = collections.first(where: { $0.id == id }) else { return }
         collections.removeAll { $0.id == id }
         let stillUsed = Set(collections.flatMap(\.itemIDs))
         deleteMany(c.itemIDs.filter { !stillUsed.contains($0) })
@@ -562,12 +608,30 @@ final class DownloadManager {
 
     /// Delete several downloads with a single save.
     func deleteMany(_ ids: [String]) {
-        guard !ids.isEmpty else { return }
-        bulkUpdate = true
-        ids.forEach(delete)
-        bulkUpdate = false
+        removeRecords(Set(ids), resumeWaiting: true)
+    }
+
+    /// Indexes, Spotlight and observers see a single change even for large playlists.
+    private func removeRecords(_ ids: Set<String>, resumeWaiting: Bool) {
+        guard !ids.isEmpty, indexReadable else { return }
+        let removed = records.filter { ids.contains($0.id) || $0.replacementFor.map(ids.contains) == true }
+        guard !removed.isEmpty else { return }
+        let removing = Set(removed.map(\.id))
+        for rec in removed {
+            let id = rec.id
+            cancelTasks(for: id, keepResumeData: false)
+            cancelProbe(id)
+            liveBytes[id] = nil
+            delegate.clearProgress(recordID: id)
+            clearRetries(for: id)
+            DownloadStore.removeFiles(for: id)
+            if case .queue(let q, let item)? = rec.source, let api = ServerDirectory.shared.api(for: rec.serverID) {
+                Task { await ServerConversion.remove(api: api, queueID: q, itemID: item) }
+            }
+        }
+        records.removeAll { removing.contains($0.id) }
         saveNow()
-        resumeWaitingForSpace()
+        if resumeWaiting { resumeWaitingForSpace() }
     }
 
     private static var collectionsURL: URL { DownloadStore.root.appendingPathComponent("collections.json") }
@@ -699,36 +763,54 @@ final class DownloadManager {
     }
     func resumeAll() { records.filter { $0.state == .paused }.map(\.id).forEach(resume) }
 
-    func delete(_ id: String) {
-        guard let i = index(of: id) else { return }
-        let rec = records[i]
-        cancelTasks(for: id, keepResumeData: false)
-        cancelProbe(id)
-        records.remove(at: i)
-        liveBytes[id] = nil
-        delegate.clearProgress(recordID: id)
-        clearRetries(for: id)
-        DownloadStore.removeFiles(for: id)
-        if case .queue(let q, let item)? = rec.source, let api = ServerDirectory.shared.api(for: rec.serverID) {
-            Task { await ServerConversion.remove(api: api, queueID: q, itemID: item) }
-        }
-        if !bulkUpdate {
-            saveNow()
-            if rec.state == .completed || rec.totalBytes != nil { resumeWaitingForSpace() }
-        }
+    func delete(_ id: String) { removeRecords([id], resumeWaiting: true) }
+
+    func canRedownloadPlayable(_ id: String) -> Bool {
+        guard indexReadable, let i = index(of: id), records[i].state == .completed,
+              let api = ServerDirectory.shared.api(for: records[i].serverID) else { return false }
+        return !api.isJellyfin && !records.contains { $0.replacementFor == id }
     }
 
-    /// Replace a download that turned out to be unplayable with a converted copy.
+    /// Preserve the existing file, playlist references and every user's progress through conversion.
     func redownloadPlayable(_ id: String) {
-        guard let rec = records.first(where: { $0.id == id }) else { return }
-        delete(id)
-        enqueue([rec.metadata], serverID: rec.serverID, quality: .original, forceConversion: true)
+        guard canRedownloadPlayable(id), let i = index(of: id) else { return }
+        let rec = records[i]
+        var repair = DownloadRecord(serverID: rec.serverID, metadata: rec.metadata, quality: .original, replacing: id)
+        repair.mediaID = rec.mediaID
+        repair.forceConversion = true
+        records.append(repair)
+        saveNow()
+        pump()
+    }
+
+    /// Restore a missing local file without dropping its record or pending progress.
+    func repairFile(_ id: String) {
+        guard indexReadable, let i = index(of: id), records[i].state == .completed,
+              !DownloadStore.fileIsComplete(records[i]) else { return }
+        records[i].source = nil
+        records[i].totalBytes = nil
+        records[i].fileName = nil
+        records[i].state = .queued
+        records[i].segments = []
+        records[i].prepareAttempts = 0
+        saveNow()
+        pump()
+    }
+
+    func repairIndex() {
+        guard !indexReadable else { return }
+        do {
+            try DownloadStore.rebuild(records)
+            indexReadable = true
+            for record in records where record.state == .assembling { startAssembly(record.id) }
+            saveNow()
+            pump()
+        } catch { actionError = "Cannot safely rebuild downloads yet. Unlock the device and reopen the app." }
     }
 
     func deleteAll(serverID: String? = nil) {
-        bulkUpdate = true
-        records.filter { serverID == nil || $0.serverID == serverID }.map(\.id).forEach(delete)
-        bulkUpdate = false
+        guard indexReadable else { return }
+        removeRecords(Set(records.filter { serverID == nil || $0.serverID == serverID }.map(\.id)), resumeWaiting: false)
         collections.removeAll { serverID == nil || $0.serverID == serverID }
         saveCollections()
         saveNow()
@@ -745,9 +827,11 @@ final class DownloadManager {
         if let progress = record.progress(for: userID) {
             record.metadata.viewOffset = progress.offset
             record.metadata.viewCount = progress.watched ? 1 : 0
+            record.metadata.lastViewedAt = progress.watchedAt
         } else if clearUnknown {
             record.metadata.viewOffset = nil
             record.metadata.viewCount = nil
+            record.metadata.lastViewedAt = nil
         }
     }
 
@@ -819,16 +903,7 @@ final class DownloadManager {
         var changed = false
         for i in updated.indices where updated[i].serverID == serverID && updated[i].progress(for: userID)?.pending != true {
             guard let item = fresh[updated[i].metadata.ratingKey] else { continue }
-            if updated[i].metadata.viewOffset != item.viewOffset || updated[i].metadata.viewCount != item.viewCount || updated[i].progress(for: userID) == nil {
-                updated[i].metadata.viewOffset = item.viewOffset
-                updated[i].metadata.viewCount = item.viewCount
-                updated[i].metadata.lastViewedAt = item.lastViewedAt
-                if updated[i].userProgress == nil { updated[i].userProgress = [:] }
-                let key = updated[i].ownerKey(userID)
-                updated[i].userProgress?[key] = OfflineProgress(
-                    offset: item.viewOffset ?? 0, watched: (item.viewCount ?? 0) > 0, pending: false)
-                changed = true
-            }
+            if updated[i].applyWatchState(item, userID: userID) { changed = true }
         }
         // Published once (and only when something changed), not once per field.
         if changed { records = updated; saveNow() }
@@ -838,20 +913,14 @@ final class DownloadManager {
     func updateMetadata(_ metadata: PlexMetadata, serverID: String) {
         guard let i = records.firstIndex(where: { $0.serverID == serverID && $0.metadata.ratingKey == metadata.ratingKey }),
               records[i].progress(for: activeUserID)?.pending != true else { return }
-        records[i].metadata.viewOffset = metadata.viewOffset
-        records[i].metadata.viewCount = metadata.viewCount
-        if records[i].userProgress == nil { records[i].userProgress = [:] }
-        let key = records[i].ownerKey(activeUserID)
-        records[i].userProgress?[key] = OfflineProgress(
-            offset: metadata.viewOffset ?? 0, watched: (metadata.viewCount ?? 0) > 0, pending: false)
-        scheduleSave()
+        if records[i].applyWatchState(metadata, userID: activeUserID) { scheduleSave() }
     }
 
     // MARK: - Scheduling
 
     /// Starts whatever work is possible right now. Idempotent.
     func pump() {
-        guard reconciled else { return }
+        guard reconciled, indexReadable else { return }
         var outstanding = tasks.values.reduce(0) { $0 + $1.count }
         let now = Date()
         // Items converting, transferring or being prepared count toward the limit.
@@ -910,11 +979,12 @@ final class DownloadManager {
         guard let total = rec.totalBytes, let url = sourceURL(rec, api: api),
               let j = rec.segments.firstIndex(where: { $0.index == seg.index }) else { return }
         let ranged = rec.segments.count > 1
-        let tag = SegmentTaskTag(recordID: rec.id, index: seg.index, start: seg.start, end: seg.end, total: total, ranged: ranged)
+        var tag = SegmentTaskTag(recordID: rec.id, index: seg.index, start: seg.start, end: seg.end, total: total, ranged: ranged)
         let base = api.baseURL.absoluteString
 
         var task: URLSessionDownloadTask
-        let resumeURL = DownloadStore.resumeDataURL(id: rec.id, index: seg.index)
+        tag.resumeKey = SegmentTaskTag.fingerprint(url: url, token: api.token, mediaID: rec.mediaID, total: total, cellular: allowCellular)
+        guard let resumeURL = tag.resumeURL else { return }
         if !ranged, seg.lastBaseURL == base, let data = try? Data(contentsOf: resumeURL) {
             // Single-stream mode: continue exactly where the last attempt stopped.
             task = session.downloadTask(withResumeData: data)
@@ -940,13 +1010,10 @@ final class DownloadManager {
 
     private func cancelTasks(for id: String, keepResumeData: Bool) {
         guard let segTasks = tasks.removeValue(forKey: id) else { return }
-        for (index, task) in segTasks {
-            if keepResumeData, SegmentTaskTag(task.taskDescription)?.ranged == false {
+        for task in segTasks.values {
+            if keepResumeData, let tag = SegmentTaskTag(task.taskDescription), !tag.ranged, let url = tag.resumeURL {
                 task.cancel { data in
-                    if let data {
-                    DownloadStore.ensureDirectory(for: id)
-                    try? data.write(to: DownloadStore.resumeDataURL(id: id, index: index), options: .atomic)
-                }
+                    if let data { try? data.write(to: url, options: .atomic) }
                 }
             } else {
                 task.cancel()
@@ -962,16 +1029,8 @@ final class DownloadManager {
             for (index, task) in segTasks {
                 if let base, records[i].segments.first(where: { $0.index == index })?.lastBaseURL == base { continue }
                 tasks[id]?[index] = nil
-                if SegmentTaskTag(task.taskDescription)?.ranged == false {
-                    task.cancel { data in
-                        if let data {
-                    DownloadStore.ensureDirectory(for: id)
-                    try? data.write(to: DownloadStore.resumeDataURL(id: id, index: index), options: .atomic)
-                }
-                    }
-                } else {
-                    task.cancel()
-                }
+                // A change of endpoint or data policy invalidates the old request.
+                task.cancel()
                 delegate.clearProgress(recordID: id, index: index)
             }
         }
@@ -1342,19 +1401,26 @@ final class DownloadManager {
         records[i].state = .assembling
         saveNow()
         let segments = records[i].segments
+        let isRepair = records[i].replacementFor != nil
         let ext = records[i].fileExtension
         let bgTask = UIApplication.shared.beginBackgroundTask(withName: "assemble-\(id)")
 
         Task.detached(priority: .utility) {
             let result = Result { try Assembler.assemble(id: id, segments: segments, totalBytes: total, ext: ext) }
+            var playable = true
+            if isRepair, case .success(let name) = result {
+                let asset = AVURLAsset(url: DownloadStore.directory(for: id).appendingPathComponent(name))
+                playable = (try? await asset.load(.isPlayable)) == true
+            }
+            let verified = playable
             await MainActor.run {
-                DownloadManager.shared.finishAssembly(id, result: result)
+                DownloadManager.shared.finishAssembly(id, result: result, verified: verified)
                 if bgTask != .invalid { UIApplication.shared.endBackgroundTask(bgTask) }
             }
         }
     }
 
-    private func finishAssembly(_ id: String, result: Result<String, Error>) {
+    private func finishAssembly(_ id: String, result: Result<String, Error>, verified: Bool) {
         assembling.remove(id)
         guard let i = index(of: id) else {
             DownloadStore.removeFiles(for: id)
@@ -1364,6 +1430,11 @@ final class DownloadManager {
         case .success(let name):
             assemblyFailures[id] = nil
             retryAt[asmKey(id)] = nil
+            if let original = records[i].replacementFor {
+                commitRepair(records[i], original: original, name: name, verified: verified)
+                pump()
+                return
+            }
             records[i].fileName = name
             records[i].state = .completed
             records[i].completedAt = Date()
@@ -1412,9 +1483,48 @@ final class DownloadManager {
         pump()
     }
 
+    private func commitRepair(_ repair: DownloadRecord, original: String, name: String, verified: Bool) {
+        guard verified, indexReadable, let i = index(of: original), records[i].state == .completed else {
+            actionError = "The replacement could not be verified. Your original download was kept."
+            delete(repair.id)
+            return
+        }
+        let source = DownloadStore.directory(for: repair.id).appendingPathComponent(name)
+        let destination = DownloadStore.directory(for: original)
+            .appendingPathComponent("playable-" + UUID().uuidString).appendingPathExtension(repair.fileExtension)
+        let oldFile = localFileURL(for: records[i])
+        do {
+            try FileManager.default.moveItem(at: source, to: destination)
+        } catch {
+            actionError = "Couldn't save the replacement. Your original download was kept."
+            delete(repair.id)
+            return
+        }
+        // Start from the live record, including progress written while conversion ran.
+        var updated = records
+        updated[i].fileName = destination.lastPathComponent
+        updated[i].fileExtension = repair.fileExtension
+        updated[i].completedAt = Date()
+        updated[i].totalBytes = repair.totalBytes
+        updated[i].isConverted = true
+        updated[i].source = repair.source
+        updated[i].conversionReason = repair.conversionReason
+        updated[i].forceConversion = true
+        updated.removeAll { $0.id == repair.id }
+        if case .queue(let q, let item)? = records[i].source, let api = ServerDirectory.shared.api(for: repair.serverID) {
+            Task { await ServerConversion.remove(api: api, queueID: q, itemID: item) }
+        }
+        records = updated
+        liveBytes[repair.id] = nil
+        liveBytes[original] = repair.totalBytes
+        DownloadStore.save(records, retiring: oldFile)
+        DownloadStore.removeFiles(for: repair.id)
+    }
+
     // MARK: - Network & endpoints
 
     private func networkChanged(connected: Bool) {
+        refreshArtworkPolicy()
         guard connected else { return }
         // Connectivity is back (or changed interface): retry immediately.
         retryAt.removeAll()
@@ -1454,6 +1564,7 @@ final class DownloadManager {
     }
 
     private func powerPolicyChanged() {
+        refreshArtworkPolicy()
         if transfersAllowed {
             pump()
         } else {
@@ -1515,18 +1626,18 @@ final class DownloadManager {
         var overBy = committedBytes(excluding: id) + bytes - cap
         if overBy > 0, freeSpaceWithWatched {
             // Songs in a downloaded playlist stay: removing them would only bring them back on the next update.
-            let inPlaylists = Set(collections.flatMap(\.itemIDs))
+            let inPlaylists = Set(collections.flatMap(\.itemIDs) + records.compactMap(\.replacementFor))
             let candidates = records
                 .filter { $0.id != id && $0.state == .completed && !$0.hasPendingProgress && isFullyWatched($0) && !inPlaylists.contains($0.id) }
                 .sorted { ($0.completedAt ?? .distantPast) < ($1.completedAt ?? .distantPast) }
             // Only remove anything when that actually makes enough room.
             if candidates.reduce(Int64(0), { $0 + ($1.totalBytes ?? 0) }) >= overBy {
-                bulkUpdate = true
+                var ids = Set<String>()
                 for r in candidates where overBy > 0 {
                     overBy -= r.totalBytes ?? 0
-                    delete(r.id)
+                    ids.insert(r.id)
                 }
-                bulkUpdate = false
+                removeRecords(ids, resumeWaiting: false)
             }
         }
         guard overBy > 0, let i = index(of: id) else { return true }
@@ -1555,7 +1666,7 @@ final class DownloadManager {
             var files: [DownloadRecord.SubtitleFile] = []
             let dir = DownloadStore.ensureDirectory(for: id)
             for s in streams {
-                guard let data = try? await api.subtitleFile(streamID: s.id) else { continue }
+                guard let data = try? await api.subtitleFile(streamID: s.id, key: s.key) else { continue }
                 let name = "sub_\(s.id).srt"
                 guard (try? data.write(to: dir.appendingPathComponent(name), options: .atomic)) != nil else { continue }
                 files.append(.init(streamID: s.id, label: s.label, fileName: name, selected: s.selected == true))
@@ -1636,8 +1747,30 @@ final class DownloadManager {
     private func asmKey(_ id: String) -> String { "\(id)|asm" }
 
     private static func fileExtension(part: PlexPart, media: PlexMedia) -> String {
-        if let file = part.file, let ext = file.split(separator: ".").last, ext.count <= 5 { return String(ext).lowercased() }
-        return (part.container ?? media.container ?? "mp4").lowercased()
+        let candidates = [part.file.map { ($0 as NSString).pathExtension }, part.container, media.container]
+        for case let ext? in candidates where !ext.isEmpty && ext.count <= 12 && ext.allSatisfy({ $0.isLetter || $0.isNumber }) {
+            return ext.lowercased()
+        }
+        return "mp4"
+    }
+
+    /// One task per unique image, with a bounded number of active transfers.
+    private struct ArtworkDestination {
+        let recordID: String
+        let destination: URL
+        let api: PlexServerAPI
+    }
+    @ObservationIgnored private var artworkJobs: [URL: [ArtworkDestination]] = [:]
+    @ObservationIgnored private var artworkTransfers: [URL: Task<Void, Never>] = [:]
+
+    private var artworkAllowed: Bool {
+        let net = NetworkMonitor.shared
+        return transfersAllowed && net.isConnected && (allowCellular || (!net.isExpensive && !net.usesCellular))
+    }
+
+    private func refreshArtworkPolicy() {
+        for task in artworkTransfers.values { task.cancel() }
+        pumpArtwork()
     }
 
     private func saveArtwork(for rec: DownloadRecord) {
@@ -1648,12 +1781,33 @@ final class DownloadManager {
         ]
         for (path, w, h, dest) in jobs {
             guard let url = api.imageURL(path, width: w, height: h) else { continue }
-            let id = rec.id
-            Task.detached(priority: .background) {
-                DownloadStore.ensureDirectory(for: id)
-                if let (data, resp) = try? await URLSession.shared.data(from: url), (resp as? HTTPURLResponse)?.statusCode == 200 {
-                    try? data.write(to: dest, options: .atomic)
-                }
+            artworkJobs[url, default: []].append(.init(recordID: rec.id, destination: dest, api: api))
+        }
+    }
+
+    private func pumpArtwork() {
+        guard artworkAllowed else { return }
+        while artworkTransfers.count < 3,
+              let url = artworkJobs.keys.first(where: { artworkTransfers[$0] == nil }) {
+            guard let jobs = artworkJobs[url], jobs.contains(where: {
+                index(of: $0.recordID) != nil && ServerDirectory.shared.authorizes($0.api)
+            }) else { artworkJobs[url] = nil; continue }
+            var request = URLRequest(url: url, timeoutInterval: 15)
+            request.allowsCellularAccess = allowCellular
+            request.allowsExpensiveNetworkAccess = allowCellular
+            artworkTransfers[url] = Task(priority: .utility) {
+                defer { artworkTransfers[url] = nil; pumpArtwork() }
+                let result = try? await URLSession.shared.data(for: request)
+                guard !Task.isCancelled, artworkAllowed else { return }
+                let destinations = artworkJobs.removeValue(forKey: url) ?? []
+                guard let (data, response) = result, (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+                let valid = destinations.filter { index(of: $0.recordID) != nil && ServerDirectory.shared.authorizes($0.api) }
+                await Task.detached(priority: .utility) {
+                    for job in valid {
+                        DownloadStore.ensureDirectory(for: job.recordID)
+                        try? data.write(to: job.destination, options: .atomic)
+                    }
+                }.value
             }
         }
     }

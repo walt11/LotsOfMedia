@@ -1,5 +1,4 @@
 import SwiftUI
-import TVServices
 
 /// Home: a spotlight on whatever is focused (its artwork fills the screen behind the page),
 /// then Continue Watching and the server's own recommendation rows.
@@ -16,6 +15,8 @@ struct TVHomeView: View {
     @State private var retry = 0
     @State private var playing: TVPlayRequest?
     @State private var opening: PlexMetadata?
+    @State private var unavailablePin = false
+    let openChannel: (String) -> Void
 
     var body: some View {
         Group {
@@ -38,6 +39,7 @@ struct TVHomeView: View {
                                 }
                             }
                         }
+                        pinnedRows
                         if let holiday, holidayItems.count >= 3 {
                             TVRow(title: holiday.rowTitle) {
                                 ForEach(holidayItems) { item in
@@ -52,7 +54,7 @@ struct TVHomeView: View {
                                 }
                             }
                         }
-                        if continueWatching.isEmpty && hubs.isEmpty && holidayItems.count < 3 {
+                        if continueWatching.isEmpty && hubs.isEmpty && holidayItems.count < 3 && session.pinnedHomeItems.isEmpty {
                             if !loaded {
                                 ProgressView("Loading Home…").padding(.horizontal, 80)
                             } else if loadFailed {
@@ -75,6 +77,53 @@ struct TVHomeView: View {
         .task(id: "\(session.status == .connected)-\(session.contentVersion)-\(retry)") { await load() }
         .fullScreenCover(item: $playing) { TVPlayerView(request: $0) }
         .navigationDestination(item: $opening) { TVDetailView(item: $0) }
+        .alert("Playlist Unavailable", isPresented: $unavailablePin) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("The server couldn't open this playlist. Try again or remove the pin from Home.")
+        }
+    }
+
+    @ViewBuilder private var pinnedRows: some View {
+        let pins = session.pinnedHomeItems
+        ForEach(TopShelfSnapshot.PinKind.allCases, id: \.self) { kind in
+            let row = pins.filter { $0.kind == kind }
+            if !row.isEmpty {
+                TVRow(title: Self.pinRowTitle(kind)) {
+                    ForEach(row) { pin in
+                        pinnedCard(pin)
+                            .buttonStyle(.borderless)
+                            .contextMenu { TVHomePinButton(pin: pin) }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func pinnedCard(_ pin: TVHomePin) -> some View {
+        switch pin.kind {
+        case .library:
+            NavigationLink(value: TVLibraryShortcut(key: pin.key)) { TVHomePinCard(pin: pin) }
+        case .playlist:
+            Button {
+                let scope = session.homePinScope
+                Task {
+                    let playlist = await session.pinnedPlaylist(pin.key)
+                    guard scope == session.homePinScope else { return }
+                    if let playlist { opening = playlist } else { unavailablePin = true }
+                }
+            } label: { TVHomePinCard(pin: pin) }
+        case .channel:
+            Button { openChannel(pin.key) } label: { TVHomePinCard(pin: pin) }
+        }
+    }
+
+    private static func pinRowTitle(_ kind: TopShelfSnapshot.PinKind) -> String {
+        switch kind {
+        case .library: String(localized: "Pinned Libraries")
+        case .playlist: String(localized: "Pinned Playlists")
+        case .channel: String(localized: "Pinned Channels")
+        }
     }
 
     /// Press and hold a Continue Watching card.
@@ -108,10 +157,8 @@ struct TVHomeView: View {
         let (watching, homeHubs) = await (cw, h)
         // Never publish a response from the previous server or profile.
         guard !Task.isCancelled, isCurrent() else { return }
-        if let watching {
-            continueWatching = watching
-            saveTopShelf()
-        }
+        if let watching { continueWatching = watching }
+        session.publishTopShelf(continueWatching: watching)
         if let homeHubs {
             let shownAbove = ["continuewatching", "ondeck", "inprogress", "home.continue"]
             hubs = homeHubs.filter { hub in
@@ -132,17 +179,39 @@ struct TVHomeView: View {
     }
 }
 
-extension TVHomeView {
-    /// Continue Watching for the Top Shelf (shown when the app is in the Home screen's top row).
-    fileprivate func saveTopShelf() {
-        TopShelfSnapshot(items: continueWatching.prefix(10).map { item in
-            TopShelfSnapshot.Item(ratingKey: item.ratingKey, title: item.tvCardTitle,
-                                  subtitle: item.kind == .episode ? item.subtitleLine : Fmt.remaining(ms: item.duration, offset: item.viewOffset),
-                                  imageURL: session.imageURL(item.posterThumb, width: 600, height: 900), progress: item.progress)
-        }, serverID: session.api?.serverID, userID: session.user?.uuid,
-           userName: session.canSwitchUsers ? session.currentHomeUser?.title ?? session.user?.title : nil,
-           posterArt: true).save()
-        TVTopShelfContentProvider.topShelfContentDidChange()
+struct TVHomePinButton: View {
+    @Environment(TVSession.self) private var session
+    let pin: TVHomePin
+
+    var body: some View {
+        if session.status == .connected, session.homePinScope != nil {
+            let pinned = session.pinnedHomeItems.contains { $0.id == pin.id }
+            Button { session.toggleHomePin(pin) } label: {
+                if pinned { Label("Remove from Home", systemImage: "pin.slash") }
+                else { Label("Pin to Home", systemImage: "pin") }
+            }
+        }
+    }
+}
+
+private struct TVHomePinCard: View {
+    let pin: TVHomePin
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            TVImage(path: pin.art, width: 640, height: 360, placeholderIcon: pin.kind.symbol)
+                .frame(width: 320, height: 180)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .hoverEffect(.highlight)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(pin.title).font(.callout.weight(.semibold)).lineLimit(1)
+                if let subtitle = pin.subtitle, !subtitle.isEmpty {
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            .frame(width: 320, alignment: .leading)
+        }
+        .clearsSpotlight()
     }
 }
 

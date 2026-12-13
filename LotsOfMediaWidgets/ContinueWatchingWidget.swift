@@ -29,8 +29,9 @@ struct ContinueWatchingEntry: TimelineEntry {
     let items: [Item]
     /// Where the items are from, carried in their links.
     var serverID: String?
+    var userID: String? = nil
 
-    func link(_ item: Item) -> URL { TopShelfSnapshot.link("play", item.id, server: serverID) }
+    func link(_ item: Item) -> URL { TopShelfSnapshot.link("play", item.id, server: serverID, user: userID) }
 }
 
 struct ContinueWatchingProvider: TimelineProvider {
@@ -56,15 +57,33 @@ struct ContinueWatchingProvider: TimelineProvider {
     private func load(limit: Int, artwork: Bool = true) async -> ContinueWatchingEntry {
         let snapshot = TopShelfSnapshot.load()
         let saved = snapshot?.items.prefix(limit) ?? []
-        var items: [ContinueWatchingEntry.Item] = []
-        for s in saved {
-            var image: UIImage?
-            if artwork, let url = s.imageURL, let (data, _) = try? await URLSession.shared.data(from: url), let full = UIImage(data: data) {
-                image = full.preparingThumbnail(of: CGSize(width: 640, height: 360)) ?? full
+        // Lock Screen entries need no requests. Home Screen posters load concurrently
+        // with a short deadline so an unreachable server cannot hold the widget hostage.
+        let media = Array(saved)
+        var images = [Int: Data]()
+        if artwork {
+            await withTaskGroup(of: (Int, Data?).self) { group in
+                for (index, savedItem) in media.enumerated() {
+                    guard let url = savedItem.imageURL else { continue }
+                    group.addTask {
+                        let request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 1.5)
+                        guard let (data, response) = try? await URLSession.shared.data(for: request),
+                              (response as? HTTPURLResponse)?.statusCode == 200 else { return (index, nil) }
+                        return (index, data)
+                    }
+                }
+                for await (index, data) in group { images[index] = data }
             }
-            items.append(.init(id: s.ratingKey, title: s.title, subtitle: s.subtitle, progress: s.progress, image: image))
         }
-        return ContinueWatchingEntry(date: .now, items: items, serverID: snapshot?.serverID)
+        let current = TopShelfSnapshot.load()
+        guard current?.userID == snapshot?.userID, current?.serverID == snapshot?.serverID else {
+            return ContinueWatchingEntry(date: .now, items: [], serverID: nil)
+        }
+        let items = media.enumerated().map { index, s in
+            let image = images[index].flatMap { UIImage(data: $0) }?.preparingThumbnail(of: CGSize(width: 640, height: 360))
+            return ContinueWatchingEntry.Item(id: s.ratingKey, title: s.title, subtitle: s.subtitle, progress: s.progress, image: image)
+        }
+        return ContinueWatchingEntry(date: .now, items: items, serverID: snapshot?.serverID, userID: snapshot?.userID)
     }
 }
 

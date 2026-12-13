@@ -14,7 +14,10 @@ final class IntentRouter {
         case downloads
         case openDownload(String)
     }
-    var pending: Action?
+    private(set) var generation = UUID()
+    var pending: Action? {
+        didSet { if pending != nil { generation = UUID() } }
+    }
 }
 
 // MARK: - App Intents (Shortcuts, Siri, Spotlight actions)

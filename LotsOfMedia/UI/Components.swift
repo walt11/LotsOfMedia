@@ -156,6 +156,7 @@ private struct PageTitleToolbar: ToolbarContent {
             .frame(maxWidth: 240, alignment: .leading)
             .fixedSize(horizontal: true, vertical: true)
             .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("page-title-\(title)")
     }
     var body: some ToolbarContent {
         if #available(iOS 26.0, *) {
@@ -1197,7 +1198,7 @@ struct ModeTitleMenu: View {
     let mode: MediaMode
     var body: some View {
         if pickerInSidebar {
-            Text("Home").font(.largeTitle.bold()).foregroundStyle(.white).fixedSize()
+            Text("Home").font(.largeTitle.bold()).foregroundStyle(.white).fixedSize().accessibilityIdentifier("page-title-Home")
                 .accessibilityAddTraits(.isHeader)
         } else {
             menu

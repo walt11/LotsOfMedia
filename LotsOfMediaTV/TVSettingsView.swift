@@ -14,7 +14,11 @@ struct TVSettingsView: View {
     @State private var passthrough = TVAudioOutput.passthrough
     @State private var stereoOnly = TVAudioOutput.stereoOnly
     @State private var askWhoIsWatching = TVProfilePicker.isEnabled
+    @State private var autoplay: TVAutoplay?
     @State private var videoQuality = TVVideoQuality.fixed
+    @State private var showWeatherSettings = false
+    @State private var checkingDVR = false
+    @State private var dvrStatus: String?
 
     private var displayName: String {
         session.jellyfinUser ?? session.currentHomeUser?.title ?? session.user?.title ?? session.user?.username ?? "Plex user"
@@ -28,6 +32,7 @@ struct TVSettingsView: View {
                 VStack(alignment: .leading, spacing: 48) {
                     if session.canSwitchUsers { profiles }
                     playback
+                    home
                     servers
                     about
                     if session.token != nil {
@@ -53,9 +58,28 @@ struct TVSettingsView: View {
                 userToSwitch = nil
             } cancel: { userToSwitch = nil }
         }
+        .fullScreenCover(isPresented: $showWeatherSettings) { TVWeatherSettingsView() }
         .alert("Sign out of Plex?", isPresented: $confirmSignOut) {
             Button("Sign Out", role: .destructive) { session.signOut() }
             Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private var home: some View {
+        let hasPins = session.status == .connected && session.homePinScope != nil
+        return TVSettingsGroup("Home", footer: hasPins ? String(localized: "Press and hold a library or channel to pin it. Playlists have a Pin to Home button.") : nil) {
+            Button { showWeatherSettings = true } label: {
+                TVSettingsRow(icon: "cloud.sun", tint: .blue, title: "Menu Weather") {
+                    Text(session.weather.place?.name ?? String(localized: "Off")).font(.headline)
+                }
+            }
+            if hasPins {
+                Button { session.togglePinnedTopShelf() } label: {
+                    TVSettingsRow(icon: "pin", tint: .orange, title: "Show Pins in Top Shelf") {
+                        Text(session.showsPinsInTopShelf ? "On" : "Off").font(.headline)
+                    }
+                }
+            }
         }
     }
 
@@ -87,7 +111,7 @@ struct TVSettingsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("LotsOfMedia \(PlexClient.version)")
                 Text("© 2026 John Walter. All rights reserved.")
-                Text("Plex is a trademark of Plex, Inc. LotsOfMedia is not affiliated with Plex.")
+                Text("Plex is a trademark of Plex, Inc. LotsOfMedia is independently developed and has no affiliation with or endorsement from Plex, Inc. or the Jellyfin Project.")
             }
             .font(.caption2).foregroundStyle(.tertiary)
         }
@@ -108,6 +132,7 @@ struct TVSettingsView: View {
     private func serverSubtitle(_ server: PlexServer, selected: Bool) -> String {
         guard selected else { return server.kindLabel(local: server.lastConnectionIsLocal) }
         switch session.status {
+        case .connected where TVPlexRoute.isTailscaleIP(session.api?.baseURL): return server.kindName + " · Tailscale IP"
         case .connected: return server.kindLabel(local: session.isLocalConnection)
         case .connecting: return server.kindName + " · Connecting…"
         case .failed: return server.kindName + " · Unavailable"
@@ -117,6 +142,7 @@ struct TVSettingsView: View {
 
     private var statusText: String {
         switch session.status {
+        case .connected where TVPlexRoute.isTailscaleIP(session.api?.baseURL): "Connected · Tailscale IP"
         case .connected: session.isLocalConnection ? "Connected · Local network" : "Connected · Remote"
         case .connecting: "Connecting…"
         case .failed: "Unavailable"
@@ -157,6 +183,18 @@ struct TVSettingsView: View {
         TVSettingsGroup("Playback") {
             Button {
                 // Automatic, then each quality from Original down, then back to Automatic.
+                let current = autoplay ?? TVAutoplay.mode(scope: session.profileScope)
+                let choices = TVAutoplay.allCases
+                let next = choices[((choices.firstIndex(of: current) ?? 0) + 1) % choices.count]
+                next.save(scope: session.profileScope)
+                autoplay = next
+            } label: {
+                TVSettingsRow(icon: "forward.end.fill", tint: .indigo, title: "Autoplay",
+                              subtitle: "Without final credits, wait until the video ends") {
+                    Text((autoplay ?? TVAutoplay.mode(scope: session.profileScope)).rawValue).font(.headline)
+                }
+            }
+            Button {
                 let all = StreamingQuality.allCases
                 if let current = videoQuality, let i = all.firstIndex(of: current) {
                     videoQuality = i + 1 < all.count ? all[i + 1] : nil
@@ -181,12 +219,13 @@ struct TVSettingsView: View {
                 evenOutVolume.toggle()
                 VolumeLeveling.isOn = evenOutVolume
             } label: {
-                TVSettingsRow(icon: "speaker.wave.2.fill", tint: .green, title: "Even Out Volume") {
+                TVSettingsRow(icon: "speaker.wave.2.fill", tint: .green, title: "Even Out Volume", subtitle: "Adjust volume in the built-in video player") {
                     TVOnOff(on: evenOutVolume)
                 }
             }
             Button {
                 stereoOnly.toggle()
+                if stereoOnly { passthrough = false; TVAudioOutput.passthrough = false }
                 TVAudioOutput.stereoOnly = stereoOnly
             } label: {
                 TVSettingsRow(icon: "hifispeaker.2.fill", tint: .teal, title: "Stereo Only", subtitle: "Mix surround sound down to two channels") {
@@ -195,6 +234,7 @@ struct TVSettingsView: View {
             }
             Button {
                 passthrough.toggle()
+                if passthrough { stereoOnly = false; TVAudioOutput.stereoOnly = false }
                 TVAudioOutput.passthrough = passthrough
             } label: {
                 TVSettingsRow(icon: "hifireceiver.fill", tint: .purple, title: "Audio Passthrough",
@@ -207,6 +247,21 @@ struct TVSettingsView: View {
 
     private var servers: some View {
         TVSettingsGroup("Server") {
+            if let api = session.api, !api.isJellyfin {
+                Button {
+                    checkingDVR = true
+                    Task {
+                        await LiveTVStore.shared.refresh(api: api, force: true)
+                        checkingDVR = false
+                        let store = LiveTVStore.shared
+                        dvrStatus = store.error ?? (store.isAvailable ? "Live TV is available" : "No DVR found on this server")
+                    }
+                } label: {
+                    TVSettingsRow(icon: "antenna.radiowaves.left.and.right", tint: .blue,
+                                  title: checkingDVR ? "Checking Live TV…" : "Check for Live TV", subtitle: dvrStatus)
+                }
+                .disabled(checkingDVR)
+            }
             ForEach(session.servers) { server in
                 let selected = server.id == session.selectedServer?.id
                 Button { Task { await session.select(server) } } label: {
@@ -462,10 +517,8 @@ struct TVAcknowledgementsView: View {
 
 /// At launch in a Plex Home: pick who's watching (with their PIN if they have one).
 struct TVProfilePicker: View {
-    /// Asked for first (a Top Shelf item's PIN-protected profile); Cancel leaves the choice open.
-    var suggested: PlexHomeUser? = nil
+    let confirmed: () -> Void
     @Environment(TVSession.self) private var session
-    @Environment(\.dismiss) private var dismiss
     @State private var userToSwitch: PlexHomeUser?
     @State private var error: String?
 
@@ -480,39 +533,42 @@ struct TVProfilePicker: View {
             if let user = userToSwitch {
                 TVPinPad(user: user) { pin in
                     try await session.switchUser(user, pin: pin)
-                    dismiss()
+                    confirmed()
                 } cancel: { userToSwitch = nil }
             } else {
                 profiles
             }
         }
-        // Once: Cancel on the suggested profile's PIN leaves the choice open.
-        .onAppear { if let suggested { userToSwitch = suggested } }
     }
 
     private var profiles: some View {
         VStack(spacing: 60) {
             Text("Who's Watching?").font(TVTheme.title(64))
-            HStack(spacing: 60) {
-                ForEach(session.homeUsers) { user in
-                    Button {
-                        // Already them (with their PIN given, if they have one): nothing to switch.
-                        if user.uuid == session.currentHomeUser?.uuid || (!user.isProtected && user.uuid == session.user?.uuid) { dismiss() }
-                        else if user.isProtected { userToSwitch = user }
-                        else { Task { await switchTo(user, pin: nil) } }
-                    } label: {
-                        VStack(spacing: 18) {
-                            TVProfileFace(user: user)
-                            HStack(spacing: 8) {
-                                Text(user.title).font(.headline).lineLimit(1)
-                                if user.isProtected { Image(systemName: "lock.fill").font(.caption) }
+            ScrollView(.horizontal) {
+                HStack(spacing: 60) {
+                    ForEach(session.homeUsers) { user in
+                        Button {
+                            if user.isProtected { userToSwitch = user }
+                            else if user.uuid == session.user?.uuid { confirmed() }
+                            else { Task { await switchTo(user, pin: nil) } }
+                        } label: {
+                            VStack(spacing: 18) {
+                                TVProfileFace(user: user)
+                                HStack(spacing: 8) {
+                                    Text(user.title).font(.headline).lineLimit(1).minimumScaleFactor(0.75)
+                                    if user.isProtected { Image(systemName: "lock.fill").font(.caption) }
+                                }
                             }
+                            .frame(width: 240)
                         }
-                        .frame(width: 240)
+                        .buttonStyle(TVProfileStyle())
                     }
-                    .buttonStyle(TVProfileStyle())
                 }
+                .padding(.horizontal, 60)
+                .padding(.vertical, 36)
+                .frame(minWidth: 1500)
             }
+            .frame(maxWidth: 1500)
             .focusSection()
             if let error { Text(error).foregroundStyle(.red) }
         }
@@ -524,7 +580,7 @@ struct TVProfilePicker: View {
         error = nil
         do {
             try await session.switchUser(user, pin: pin)
-            dismiss()
+            confirmed()
         } catch {
             self.error = error.localizedDescription
         }

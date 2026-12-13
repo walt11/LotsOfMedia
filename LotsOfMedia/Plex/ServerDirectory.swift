@@ -47,8 +47,18 @@ final class ServerDirectory: @unchecked Sendable {
     /// Replace account-discovered servers while keeping manually added ones.
     func setDiscovered(_ discovered: [PlexServer]) {
         lock.withLock {
-            let manual = _servers.filter { $0.isManual && !discovered.map(\.id).contains($0.id) }
-            _servers = discovered + manual
+            let ids = Set(discovered.map(\.id))
+            let manual = _servers.filter { $0.isManual && !ids.contains($0.id) }
+            // A refresh may omit a privately entered address. Preserve only the
+            // address for the same server, never the old account's credentials.
+            _servers = discovered.map { fresh in
+                guard !fresh.isJellyfin,
+                      let route = _servers.first(where: { $0.id == fresh.id })?.connections
+                        .first(where: { $0.addedByUser == true }) else { return fresh }
+                var server = fresh
+                server.connections = [route] + fresh.connections.filter { $0.uri != route.uri }
+                return server
+            } + manual
             persist()
         }
     }

@@ -1,10 +1,19 @@
 import SwiftUI
 
+struct TVLibraryShortcut: Hashable, Identifiable {
+    let key: String
+    var id: String { key }
+}
+
 /// Library: pick Movies, TV Shows, Music or Playlists, then browse everything in a grid —
 /// sorted and filtered (unwatched, genre, decade, 4K), as collections, or by first letter.
 struct TVLibraryView: View {
     @Environment(TVSession.self) private var session
     @State private var sectionKey: String?
+
+    init(initialSection: String? = nil) {
+        _sectionKey = State(initialValue: initialSection)
+    }
     @State private var view: ViewMode = .all
     @State private var sort = Self.sorts[0]
     @State private var unwatchedOnly = false
@@ -18,8 +27,10 @@ struct TVLibraryView: View {
     @State private var loadedKey = ""
     @State private var items: [PlexMetadata] = []
     @State private var total: Int?
+    @State private var firstOffset = 0
+    @State private var lastFocusedID: String?
     @State private var loadFailed = false
-    @State private var failedNextPage = false
+    @State private var failedPage: (replace: Bool, size: Int, start: Int?, refresh: Bool)?
     @State private var jumpTask: Task<Void, Never>?
     @State private var retry = 0
     /// A page requested for a list that's since changed is dropped, and doesn't hold up the new list.
@@ -31,7 +42,11 @@ struct TVLibraryView: View {
     private var sections: [PlexDirectory] { session.browsableSections + session.photoSections }
     private var isPhotos: Bool { section?.type == "photo" }
     private var isPlaylists: Bool { sectionKey == Self.playlistsKey }
-    private var section: PlexDirectory? { isPlaylists ? nil : (sections.first { $0.key == sectionKey } ?? sections.first) }
+    private var section: PlexDirectory? {
+        if isPlaylists { return nil }
+        if let sectionKey { return sections.first { $0.key == sectionKey } }
+        return sections.first
+    }
     private let pageSize = 100
     private let columns = [GridItem(.adaptive(minimum: 250, maximum: 260), spacing: 48)]
 
@@ -57,6 +72,12 @@ struct TVLibraryView: View {
                 TVConnectionStatus()
             } else if sections.isEmpty {
                 Text("This server has no movie, TV or music libraries.").foregroundStyle(.secondary)
+            } else if sectionKey != nil, !isPlaylists, section == nil {
+                VStack(spacing: 18) {
+                    Text("This library is no longer available.").foregroundStyle(.secondary)
+                    Button("Browse Libraries") { if let first = sections.first { select(first.key) } }
+                        .buttonStyle(TVActionStyle())
+                }
             } else {
                 ScrollViewReader { proxy in
                     HStack(alignment: .top, spacing: 20) {
@@ -71,8 +92,9 @@ struct TVLibraryView: View {
                                     VStack(alignment: .leading, spacing: 12) {
                                         Text("Couldn't load the library.").foregroundStyle(.secondary)
                                         Button("Try Again") {
-                                            if failedNextPage {
-                                                Task { await loadPage(replace: false, size: pageSize) }
+                                            if let page = failedPage {
+                                                Task { await loadPage(replace: page.replace, size: page.size,
+                                                                      start: page.start, refresh: page.refresh) }
                                             } else {
                                                 retry += 1
                                             }
@@ -92,6 +114,13 @@ struct TVLibraryView: View {
             }
         }
         .onDisappear { jumpTask?.cancel() }
+        .onChange(of: focusedItem) { _, id in
+            guard let id else { return }
+            lastFocusedID = id
+            if firstOffset > 0, items.prefix(8).contains(where: { $0.id == id }), !loading {
+                Task { await loadEarlier() }
+            }
+        }
         .task(id: session.status == .connected) { if session.sections.isEmpty { await session.refreshSections() } }
         .task(id: "\(sectionKey ?? "")-\(session.contentVersion)") { await loadFilters() }
         .task(id: "\(listKey)-\(session.contentVersion)-\(retry)") {
@@ -104,14 +133,21 @@ struct TVLibraryView: View {
     // MARK: Rows
 
     private var sectionRow: some View {
-        HStack(spacing: 24) {
-            ForEach(sections, id: \.key) { s in
-                Button { select(s.key) } label: { Label(s.title, systemImage: icon(s)) }
-                    .buttonStyle(TVActionStyle(selected: s.key == section?.key))
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 24) {
+                ForEach(sections, id: \.key) { s in
+                    Button { select(s.key) } label: {
+                        Label(s.title, systemImage: icon(s)).minimumScaleFactor(0.8).frame(maxWidth: 1050)
+                    }
+                        .buttonStyle(TVActionStyle(selected: s.key == section?.key))
+                        .contextMenu { TVHomePinButton(pin: .library(s)) }
+                }
+                Button { select(Self.playlistsKey) } label: { Label("Playlists", systemImage: "music.note.list") }
+                    .buttonStyle(TVActionStyle(selected: isPlaylists))
             }
-            Button { select(Self.playlistsKey) } label: { Label("Playlists", systemImage: "music.note.list") }
-                .buttonStyle(TVActionStyle(selected: isPlaylists))
+            .padding(.vertical, 14)
         }
+        .scrollClipDisabled()
         .focusSection()
     }
 
@@ -256,13 +292,19 @@ struct TVLibraryView: View {
 
     /// Reloads the entries already on screen, keeping scroll position and focus.
     private func refreshInPlace() async {
-        await loadPage(replace: true, size: max(items.count, pageSize))
+        guard !loading else { return }
+        if isPlaylists || isPhotos {
+            await loadPage(replace: true, size: isPhotos ? min(max(items.count, pageSize), 300) : pageSize)
+        } else {
+            let focusIndex = lastFocusedID.flatMap { key in items.firstIndex { $0.id == key } } ?? 0
+            await loadPage(replace: true, size: pageSize, start: firstOffset + (focusIndex / pageSize) * pageSize, refresh: true)
+        }
     }
 
     private func reload() async {
-        items = []; total = nil; letters = []
+        items = []; total = nil; letters = []; firstOffset = 0; lastFocusedID = nil
         loadFailed = false
-        failedNextPage = false
+        failedPage = nil
         jumpTask?.cancel()
         paging.reset()
         let generation = paging.generation
@@ -287,11 +329,17 @@ struct TVLibraryView: View {
     }
 
     private func loadMore(size: Int? = nil) async {
-        guard !isPlaylists, !loadFailed, total.map({ items.count < $0 }) ?? true else { return }
+        guard !isPlaylists, !loadFailed, total.map({ firstOffset + items.count < $0 }) ?? true else { return }
         await loadPage(replace: false, size: size ?? pageSize)
     }
 
-    private func loadPage(replace: Bool, size: Int) async {
+    private func loadEarlier() async {
+        guard firstOffset > 0, !loading else { return }
+        let count = min(firstOffset, pageSize)
+        await loadPage(replace: false, size: count, start: firstOffset - count)
+    }
+
+    private func loadPage(replace: Bool, size: Int, start: Int? = nil, refresh: Bool = false) async {
         guard !Task.isCancelled, loadedKey == listKey, let api = session.api,
               let request = paging.begin() else { return }
         defer { paging.finish(request) }
@@ -308,38 +356,61 @@ struct TVLibraryView: View {
                 let path = mode == .collections ? "/library/sections/\(section.key)/collections" : "/library/sections/\(section.key)/all"
                 var query = [URLQueryItem(name: "sort", value: isPhotos ? "originallyAvailableAt:desc" : mode == .collections ? "titleSort" : sort.key)]
                 if mode == .all { query += filterQuery }
-                let page = try await api.page(path, start: replace ? 0 : items.count, size: size, query: query)
+                let offset = start ?? (replace ? 0 : firstOffset + items.count)
+                let page = try await api.page(path, start: offset, size: size, query: query)
                 guard !Task.isCancelled, key == listKey, request == paging.generation else { return }
-                if replace { items = page.metadata } else { items += page.metadata }
-                total = page.metadata.isEmpty ? items.count : page.totalSize ?? (page.metadata.count < size ? items.count : nil)
+                let incoming = page.metadata
+                if refresh {
+                    let updated = Dictionary(incoming.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                    if firstOffset == 0 && items.count <= pageSize {
+                        items = incoming
+                    } else {
+                        items = items.map { updated[$0.id] ?? $0 }
+                    }
+                } else if replace {
+                    items = incoming
+                    firstOffset = offset
+                } else if offset < firstOffset {
+                    guard incoming.count == firstOffset - offset else { throw PlexError.invalidResponse }
+                    items.insert(contentsOf: incoming, at: 0)
+                    firstOffset = offset
+                } else {
+                    items += incoming
+                }
+                total = page.totalSize ?? (incoming.isEmpty ? offset : total)
+                // Retain neighbors for smooth reverse scrolling without accumulating every page.
+                if !isPhotos, items.count > pageSize * 5, let current = focusedItem,
+                   let focusIndex = items.firstIndex(where: { $0.id == current }) {
+                    if focusIndex >= pageSize * 3 {
+                        items.removeFirst(pageSize)
+                        firstOffset += pageSize
+                    } else if focusIndex < pageSize * 2 {
+                        items.removeLast(pageSize)
+                    }
+                }
             }
             loadFailed = false
-            failedNextPage = false
+            failedPage = nil
         } catch {
             guard !Task.isCancelled, key == listKey, request == paging.generation else { return }
             loadFailed = true
-            failedNextPage = !replace
+            failedPage = (replace, size, start, refresh)
         }
     }
 
-    /// Loads pages up to the letter's first item, then moves focus (and the grid) there.
+    /// Jump directly to the requested page. Focusing the leading rows loads earlier neighbors.
     private func jump(to letter: Letter, proxy: ScrollViewProxy) async {
         guard letters.contains(letter) else { return }
-        let key = listKey, generation = paging.generation
+        let key = listKey
         let offset = letters.prefix { $0 != letter }.reduce(0) { $0 + $1.size }
-        while items.count <= offset, !loadFailed, total.map({ items.count < $0 }) ?? true {
-            guard !Task.isCancelled, key == listKey, generation == paging.generation else { return }
-            if loading {
-                try? await Task.sleep(for: .milliseconds(50))
-                continue
-            }
-            let before = items.count
-            // Everything up to the letter in one request (or a few, in a very large library).
-            await loadMore(size: min(max(offset + pageSize - before, pageSize), 2000))
-            if items.count == before { break }
+        if !(firstOffset..<(firstOffset + items.count)).contains(offset) {
+            paging.reset()
+            await loadPage(replace: true, size: pageSize, start: offset)
         }
-        guard !Task.isCancelled, key == listKey, generation == paging.generation, items.indices.contains(offset) else { return }
-        let id = items[offset].id
+        guard !Task.isCancelled, key == listKey, items.indices.contains(offset - firstOffset) else { return }
+        let id = items[offset - firstOffset].id
+        await Task.yield()
+        guard !Task.isCancelled, key == listKey else { return }
         proxy.scrollTo(id, anchor: .top)
         focusedItem = id
     }

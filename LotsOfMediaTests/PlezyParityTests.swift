@@ -89,7 +89,7 @@ final class PlezyParityTests: XCTestCase {
         XCTAssertEqual(part.selectedAudio?.channels, 6)
         let text = try XCTUnwrap(part.subtitleStreams.first { $0.codec == "srt" })
         XCTAssertTrue(text.isSidecarText, "Text subtitles come from the server as SRT the app draws")
-        XCTAssertEqual(JellyfinBridge.subtitleKey(for: text.id), "/Videos/ep1/src4k/Subtitles/2/0/Stream.srt")
+        XCTAssertEqual(text.key, "/Videos/ep1/src4k/Subtitles/2/0/Stream.srt")
         let image = try XCTUnwrap(part.subtitleStreams.first { $0.codec == "pgs" })
         XCTAssertNil(image.key, "Image subtitles are burned in or played by the built-in player")
         XCTAssertTrue(PlaybackDecider.canPlayNatively(media: hd, kind: .episode))
@@ -360,5 +360,36 @@ final class PlezyParityTests: XCTestCase {
         XCTAssertEqual(AudioSyncLabel.text(-50), "−50 ms")
         XCTAssertEqual(PlaybackSpeeds.video.first, 0.25)
         XCTAssertEqual(PlaybackSpeeds.video.last, 4)
+    }
+}
+
+
+extension PlezyParityTests {
+    func testPreviouslyCollidingJellyfinSourcesAndProfilesHaveIndependentTracks() throws {
+        var bridge = JellyfinBridge(api: jellyfinAPI())
+        func part(_ suffix: String) throws -> PlexPart {
+            let source = String(repeating: "0", count: 28) + suffix
+            let stream: [String: Any] = ["Type": "Subtitle", "Index": 1002, "IsTextSubtitleStream": true]
+            let info: [String: Any] = ["Id": source, "MediaStreams": [stream]]
+            let j: [String: Any] = ["Name": "Fixture", "Type": "Movie", "Id": source, "MediaSources": [info]]
+            return try XCTUnwrap(decode(bridge.map(j)).primaryPart)
+        }
+        bridge.userID = "A"
+        let first = try part("00cb"), second = try part("0490")
+        XCTAssertNotEqual(first.id, second.id)
+        let sub = try XCTUnwrap(first.subtitleStreams.first)
+        XCTAssertTrue(sub.key?.contains("00cb/Subtitles/1002/") == true)
+        JellyfinBridge.setStreamSelection(partID: first.id, audio: nil, subtitle: sub.id)
+        XCTAssertEqual(try part("00cb").selectedSubtitle?.id, sub.id)
+        XCTAssertNil(try part("0490").selectedSubtitle)
+        bridge.userID = "B"
+        XCTAssertNil(try part("00cb").selectedSubtitle)
+    }
+
+    func testUnsupportedJellyfinRenameDoesNotReportSuccess() async throws {
+        do {
+            try await jellyfinAPI().renamePlaylist("mix", title: "Renamed")
+            XCTFail("Jellyfin rename must be explicitly unsupported until implemented.")
+        } catch PlexError.unsupported {}
     }
 }

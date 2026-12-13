@@ -211,6 +211,7 @@ enum DiagnosticsBuilder {
 struct PlaybackInfoView: View {
     enum Source {
         case video(VideoPlaybackController)
+        case builtIn(BuiltInPlaybackController)
         case music
     }
     let source: Source
@@ -254,6 +255,7 @@ struct PlaybackInfoView: View {
     private func build() async -> PlaybackDiagnostics {
         switch source {
         case .video(let p): return await DiagnosticsBuilder.build(p.diagnosticsInput)
+        case .builtIn(let p): return await DiagnosticsBuilder.build(p.diagnosticsInput)
         case .music:
             guard let input = AudioPlayer.shared.diagnosticsInput else { return PlaybackDiagnostics() }
             return await DiagnosticsBuilder.build(input)

@@ -18,16 +18,20 @@ final class LivePlaybackController: ObservableObject {
     @Published private(set) var airPlayDevice: String?
     private var externalObservation: NSKeyValueObservation?
 
-    private let api: PlexServerAPI
+    private var api: PlexServerAPI
     private let dvrKey: String
-    private let quality: StreamingQuality
-    private let isLocal: Bool
+    private let selectedQuality: StreamingQuality
+    private let stallWatch = PlaybackStallWatch()
+    private var quality: StreamingQuality
+    private var recoveryAttempts = 0
+    private var isLocal: Bool
     private var session: LiveSession?
     private var sessionID = ""
     private var timeObserver: Any?
     private var itemCancellables = Set<AnyCancellable>()
     private var focusObservation: AnyCancellable?
     private var lastReport = Date.distantPast
+    private var lastGuideCheck = Date.distantPast
     private var stopped = false
     private var chromeTask: Task<Void, Never>?
     private var tuneTask: Task<Void, Never>?
@@ -42,6 +46,7 @@ final class LivePlaybackController: ObservableObject {
         self.channel = channel
         self.api = api
         self.dvrKey = dvrKey
+        self.selectedQuality = quality
         self.quality = quality
         self.isLocal = isLocal
         refreshGuideInfo()
@@ -95,13 +100,15 @@ final class LivePlaybackController: ObservableObject {
         guard new.id != channel.id || errorMessage != nil else { return }
         PlaybackFocus.claim(player)
         endSession()
+        recoveryAttempts = 0
+        quality = selectedQuality
         if new.id != channel.id { previousChannel = channel }
         channel = new
         refreshGuideInfo()
-        tune(new)
+        tune(new, resolveRoute: true)
     }
 
-    private func tune(_ ch: LiveChannel) {
+    private func tune(_ ch: LiveChannel, resolveRoute: Bool = false) {
         isTuning = true
         errorMessage = nil
         tuneTask?.cancel()
@@ -111,7 +118,17 @@ final class LivePlaybackController: ObservableObject {
             // The stream uses this device's identifier, so the old one must be fully stopped
             // first: a late stop would end the new stream (the server then answers 400).
             await previousEnd?.value
+            await LiveSessionGate.wait(for: api)
             do {
+                try Task.checkCancellation()
+                if resolveRoute, let route = try? await ConnectionResolver.playbackRoute(replacing: api) {
+                    try Task.checkCancellation()
+                    api = route
+                    isLocal = ServerDirectory.shared.server(id: route.serverID)?.connections
+                        .first { $0.uri == route.baseURL.absoluteString }?.local ?? isLocal
+                }
+                try Task.checkCancellation()
+                guard ServerDirectory.shared.authorizes(api) else { throw URLError(.userAuthenticationRequired) }
                 // A tuner can take a few seconds to free up after the last stream; retry briefly.
                 var tuned: LiveSession?
                 for attempt in 0..<3 {
@@ -131,7 +148,7 @@ final class LivePlaybackController: ObservableObject {
                 sessionID = PlexClient.identifier
                 // The tune response's times describe the server's rolling capture, not the
                 // program, so the guide's entry wins when there is one.
-                if LiveTVStore.shared.current(on: ch.id) == nil, let a = s.airing { airing = a }
+                refreshGuideInfo()
                 let url = api.liveStreamURL(session: s, sessionID: sessionID, quality: quality, isLocal: isLocal)
                 // Plex sets up the conversion during the decision request; asking for the
                 // stream first fails with 400.
@@ -163,21 +180,41 @@ final class LivePlaybackController: ObservableObject {
         item.preferredForwardBufferDuration = 6
         player.replaceCurrentItem(with: item)
         player.allowsExternalPlayback = true
+        stallWatch.start(position: { [weak self, weak item] in
+            guard let self, let item, self.player.currentItem === item, PlaybackFocus.owns(self.player),
+                  self.isTuning || self.player.timeControlStatus != .paused else { return nil }
+            let time = item.currentTime().seconds
+            return time.isFinite ? time : 0
+        }, stalled: { [weak self] in self?.recoverLive() })
         item.publisher(for: \.status)
             .receive(on: RunLoop.main)
             .sink { [weak self, weak item] status in
-                guard let self, let item else { return }
+                guard let self, let item, self.player.currentItem === item else { return }
                 switch status {
                 case .readyToPlay:
                     self.isTuning = false
                     if PlaybackFocus.owns(self.player) { self.player.play() }
                 case .failed:
-                    self.isTuning = false
-                    self.errorMessage = "The live stream stopped. " + (item.error?.localizedDescription ?? "")
+                    self.recoverLive()
                 default: break
                 }
             }
             .store(in: &itemCancellables)
+    }
+
+    private func recoverLive() {
+        stallWatch.cancel()
+        guard !stopped, PlaybackFocus.owns(player) else { return }
+        guard recoveryAttempts < 3 else {
+            endSession()
+            isTuning = false
+            errorMessage = "The live stream stopped. Try again when the connection improves."
+            return
+        }
+        recoveryAttempts += 1
+        quality = quality.lowerForStall
+        endSession(resolveRoute: true)
+        tune(channel, resolveRoute: true)
     }
 
     func retry() { switchTo(channel) }
@@ -207,13 +244,15 @@ final class LivePlaybackController: ObservableObject {
             let behind = lag.isFinite && lag > 15
             if behind != isBehindLive { isBehindLive = behind }
         }
-        if let a = airing, !a.isOnAir() { refreshGuideInfo() }
+        if Date().timeIntervalSince(lastGuideCheck) >= 15 || airing?.isOnAir() == false { refreshGuideInfo() }
         if Date().timeIntervalSince(lastReport) >= 10 { report(state: player.timeControlStatus == .paused ? "paused" : "playing") }
     }
 
     private func refreshGuideInfo() {
         let store = LiveTVStore.shared
-        if let now = store.current(on: channel.id) { airing = now }
+        lastGuideCheck = Date()
+        let fallback = session?.airing
+        airing = store.current(on: channel.id) ?? (fallback?.isOnAir() == true ? fallback : nil)
         upNext = store.next(on: channel.id)
         player.currentItem?.externalMetadata = metadataItems()
     }
@@ -247,18 +286,23 @@ final class LivePlaybackController: ObservableObject {
         }
     }
 
-    private func endSession() {
+    private func endSession(resolveRoute: Bool = false) {
         tuneTask?.cancel()
+        stallWatch.cancel()
         itemCancellables.removeAll()
+        let position = player.currentTime().seconds
         player.replaceCurrentItem(with: nil)
-        guard session != nil else { return }
-        let reported = report(state: "stopped")
+        guard let session else { return }
         let api = api, sid = sessionID
         ending = Task {
-            await reported?.value
-            await api.stopTranscode(sessionID: sid)
+            let route = resolveRoute ? ((try? await ConnectionResolver.playbackRoute(replacing: api)) ?? api) : api
+            let ms = position.isFinite ? Int(position * 1000) : 0
+            try? await route.timeline(ratingKey: session.ratingKey, key: session.path, state: "stopped",
+                                      timeMs: ms, durationMs: nil, sessionID: sid, timeout: 2)
+            await route.stopTranscode(sessionID: sid)
         }
-        session = nil
+        if let ending { LiveSessionGate.register(ending, for: api) }
+        self.session = nil
     }
 
     func stop() {
@@ -384,7 +428,7 @@ final class LivePlayerViewController: UIViewController, AVPlayerViewControllerDe
     static func present(channel: LiveChannel, app: AppState) {
         guard let api = app.api, let dvr = LiveTVStore.shared.dvr, let top = VideoPresenter.topViewController() else { return }
         let playback = LivePlaybackController(channel: channel, api: api, dvrKey: dvr.key,
-                                              quality: app.streamingQuality, isLocal: app.isLocalConnection)
+                                              quality: app.effectiveVideoQuality, isLocal: app.isLocalConnection)
         let vc = LivePlayerViewController()
         vc.playback = playback
         vc.modalPresentationStyle = .fullScreen

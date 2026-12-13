@@ -102,3 +102,63 @@ final class CapturedDownloadOwnerTests: XCTestCase {
         XCTAssertNil(record.progress(for: "plex"))
     }
 }
+
+
+extension DownloadRobustnessTests {
+    func testDamagedInventoryCannotAuthorizeCleanupAndBackupCanRestore() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("downloads.json")
+        try Data("[{".utf8).write(to: url)
+        XCTAssertFalse(DownloadStore.load(at: url).readable)
+        let items = try [record("one"), record("two")]
+        let good = try JSONEncoder().encode(items)
+        let objects = try XCTUnwrap(JSONSerialization.jsonObject(with: good) as? [[String: Any]])
+        try JSONSerialization.data(withJSONObject: [objects[0], ["unexpected": true]]).write(to: url)
+        let partial = DownloadStore.load(at: url)
+        XCTAssertFalse(partial.readable)
+        XCTAssertEqual(partial.records.map(\.id), [items[0].id])
+        try good.write(to: url.appendingPathExtension("backup"))
+        let restored = DownloadStore.load(at: url)
+        XCTAssertTrue(restored.readable)
+        XCTAssertEqual(restored.records.map(\.id), items.map(\.id))
+        XCTAssertNotNil(DownloadStore.validated(try Data(contentsOf: url)))
+        XCTAssertNil(DownloadStore.validated(try JSONEncoder().encode(items + items)))
+        var invalid = items[0]
+        invalid.fileName = "../other/media.mp4"
+        XCTAssertNil(DownloadStore.validated(try JSONEncoder().encode([invalid])))
+    }
+
+    func testMediaSurvivesUnknownDirectoryCleanupAndSizeCheckDetectsTruncation() throws {
+        var r = try record(UUID().uuidString)
+        let dir = DownloadStore.ensureDirectory(for: r.id)
+        defer { DownloadStore.removeFiles(for: r.id) }
+        r.fileName = "media.mp4"
+        r.state = .completed
+        r.totalBytes = 100
+        try Data(repeating: 0, count: 80).write(to: dir.appendingPathComponent("media.mp4"))
+        let names = try FileManager.default.contentsOfDirectory(atPath: DownloadStore.root.path)
+        DownloadStore.removeOrphans(keeping: Set(names).subtracting([r.id]))
+        XCTAssertFalse(DownloadStore.fileIsComplete(r))
+        r.totalBytes = 80
+        XCTAssertTrue(DownloadStore.fileIsComplete(r))
+        let replacement = DownloadRecord(serverID: r.serverID, metadata: r.metadata, quality: .original, replacing: r.id)
+        XCTAssertNotEqual(replacement.id, r.id)
+        XCTAssertEqual(replacement.replacementFor, r.id)
+    }
+
+    func testBackgroundTaskIdentityIncludesNetworkPolicyAndOwner() throws {
+        func key(_ token: String, _ media: Int, _ allow: Bool) -> String {
+            SegmentTaskTag.fingerprint(url: URL(string: "https://example.invalid/media")!, token: token, mediaID: media, total: 200, cellular: allow)
+        }
+        var tag = SegmentTaskTag(recordID: "srv_1", index: 0, start: 0, end: 199, total: 200, ranged: false)
+        XCTAssertNil(tag.resumeURL)
+        tag.resumeKey = key("account-A", 1, true)
+        XCTAssertEqual(SegmentTaskTag(tag.encoded), tag)
+        XCTAssertNotEqual(tag.resumeKey, key("account-A", 1, false))
+        XCTAssertNotEqual(tag.resumeKey, key("account-B", 1, true))
+        XCTAssertNotEqual(tag.resumeKey, key("account-A", 2, true))
+        XCTAssertFalse(tag.encoded.contains("account-A"))
+    }
+}

@@ -22,6 +22,8 @@ struct PlexContainer: Decodable {
     /// Set on play queue responses.
     var playQueueID: Int?
     var metadata: [PlexMetadata]
+    /// A malformed or missing list must never stand in for an empty playlist during sync.
+    let hasCompleteMetadata: Bool
     var directories: [PlexDirectory]
     var hubs: [PlexHub]
     var downloadQueues: [DownloadQueueInfo]
@@ -50,7 +52,13 @@ struct PlexContainer: Decodable {
         librarySectionID = c.lossyInt(.librarySectionID)
         viewGroup = c.lossyString(.viewGroup)
         playQueueID = c.lossyInt(.playQueueID)
-        metadata = c.lossyArray(PlexMetadata.self, .Metadata)
+        if let rows = try? c.decode([PlexMetadata].self, forKey: .Metadata) {
+            metadata = rows
+            hasCompleteMetadata = true
+        } else {
+            metadata = []
+            hasCompleteMetadata = !c.contains(.Metadata) && (size == 0 || totalSize == 0)
+        }
         directories = c.lossyArray(PlexDirectory.self, .Directory)
         hubs = c.lossyArray(PlexHub.self, .Hub)
         downloadQueues = c.lossyArray(DownloadQueueInfo.self, .DownloadQueue)
@@ -165,6 +173,15 @@ struct PlexHub: Decodable, Identifiable {
     var id: String { (hubIdentifier ?? "") + title + (key ?? "") }
 
     enum CodingKeys: String, CodingKey { case hubIdentifier, title, type, key, size, more, style, Metadata, Directory }
+
+    init(cachedTitle: String, type: String, items: [PlexMetadata]) {
+        self.hubIdentifier = "local.search.\(type)"
+        self.title = cachedTitle
+        self.type = type
+        self.size = items.count
+        self.metadata = items
+        self.directories = []
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -785,12 +802,14 @@ struct PlexConnection: Codable, Hashable {
     var local: Bool
     var relay: Bool
     var IPv6: Bool?
+    /// Optional so connections stored by earlier versions still decode.
+    var addedByUser: Bool?
 
     init(uri: String, local: Bool, relay: Bool) {
         self.uri = uri; self.local = local; self.relay = relay
     }
 
-    enum CodingKeys: String, CodingKey { case `protocol`, address, port, uri, local, relay, IPv6 }
+    enum CodingKeys: String, CodingKey { case `protocol`, address, port, uri, local, relay, IPv6, addedByUser }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.protocol = c.lossyString(.protocol)
@@ -800,6 +819,7 @@ struct PlexConnection: Codable, Hashable {
         local = c.lossyBool(.local) ?? false
         relay = c.lossyBool(.relay) ?? false
         IPv6 = c.lossyBool(.IPv6)
+        addedByUser = c.lossyBool(.addedByUser)
     }
 
     /// Lower is better: local direct, then remote direct https, remote http, relay.
@@ -886,6 +906,8 @@ struct PlexResource: Decodable {
         let c = try decoder.container(keyedBy: PlexServer.CodingKeys.self)
         provides = c.lossyString(.provides)
         server = try PlexServer(from: decoder)
+        // A plex.tv resource cannot confer the user's manual address preference.
+        for i in server.connections.indices { server.connections[i].addedByUser = nil }
     }
 }
 

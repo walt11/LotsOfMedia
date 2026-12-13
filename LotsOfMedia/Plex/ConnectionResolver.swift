@@ -7,7 +7,55 @@ enum ConnectionResolver {
     /// How long a better (local or https) address may still answer after a worse one has.
     static let graceAfterFirstAnswer: Duration = .milliseconds(400)
 
-    static func resolve(_ server: PlexServer) async throws -> String {
+    private struct Check {
+        let id = UUID()
+        let generation: Int
+        let token: String?
+        let connections: [PlexConnection]
+        let task: Task<String, Error>
+    }
+    @MainActor private static var checks: [String: Check] = [:]
+
+    /// Foreground UI, CarPlay and a stalled song can all need a route at once.
+    @MainActor static func resolve(_ server: PlexServer) async throws -> String {
+        let network = NetworkMonitor.shared
+        guard network.isConnected else { throw URLError(.notConnectedToInternet) }
+        let generation = network.pathGeneration
+        let check: Check
+        if let existing = checks[server.id], existing.generation == generation,
+           existing.token == server.accessToken, existing.connections == server.connections {
+            check = existing
+        } else {
+            checks[server.id]?.task.cancel()
+            check = Check(generation: generation, token: server.accessToken, connections: server.connections,
+                          task: Task { try await findEndpoint(for: server) })
+            checks[server.id] = check
+        }
+        defer { if checks[server.id]?.id == check.id { checks[server.id] = nil } }
+        let uri = try await check.task.value
+        try Task.checkCancellation()
+        guard generation == network.pathGeneration, network.isConnected else { throw CancellationError() }
+        if let current = ServerDirectory.shared.server(id: server.id), current.accessToken == server.accessToken,
+           current.connections == server.connections {
+            ServerDirectory.shared.setEndpoint(uri, for: server.id)
+        }
+        return uri
+    }
+
+    /// Re-resolve only the original server and profile. A failed probe must not switch accounts.
+    @MainActor static func playbackRoute(replacing api: PlexServerAPI) async throws -> PlexServerAPI {
+        let directory = ServerDirectory.shared
+        guard directory.authorizes(api), let server = directory.server(id: api.serverID) else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        let uri = try await resolve(server)
+        guard directory.authorizes(api), let url = URL(string: uri) else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        return PlexServerAPI(baseURL: url, token: api.token, serverID: api.serverID)
+    }
+
+    private static func findEndpoint(for server: PlexServer) async throws -> String {
         var candidates = server.connections
         if let last = ServerDirectory.shared.endpointURI(for: server.id), !candidates.contains(where: { $0.uri == last }) {
             candidates.append(PlexConnection(uri: last, local: false, relay: false))
@@ -16,11 +64,14 @@ enum ConnectionResolver {
 
         enum Outcome { case answered(Result), failed, graceOver }
         let best: Result? = await withTaskGroup(of: Outcome.self) { group in
+            let preferred = candidates.first { $0.addedByUser == true }
             for conn in candidates {
                 group.addTask {
+                    let pinned = conn.addedByUser == true
+                    let skipID = server.isManual && !server.isJellyfin && !pinned
                     let ok = await probe(uri: conn.uri, timeout: conn.local ? 4 : 8,
-                                         expectedID: server.isManual && !server.isJellyfin ? nil : server.clientIdentifier)
-                    return ok ? .answered(Result(uri: conn.uri, rank: conn.rank)) : .failed
+                                         expectedID: skipID ? nil : server.clientIdentifier, requireID: pinned)
+                    return ok ? .answered(Result(uri: conn.uri, rank: pinned ? -1 : conn.rank)) : .failed
                 }
             }
             var best: Result?
@@ -29,8 +80,8 @@ enum ConnectionResolver {
                 switch outcome {
                 case .answered(let r):
                     if best == nil || r.rank < best!.rank { best = r }
-                    if r.rank <= 1 { group.cancelAll(); return best }  // can't beat local
-                    // A remote address works: give a better one a moment, instead of waiting for
+                    if r.rank < 0 || (preferred == nil && r.rank <= 1) { group.cancelAll(); return best }
+                    // One address works. Give a preferred one a moment, instead of waiting for
                     // every unreachable address (away from home) to time out.
                     if !graceStarted {
                         graceStarted = true
@@ -47,14 +98,11 @@ enum ConnectionResolver {
         }
         guard let best else { throw PlexError.noReachableConnection }
         try Task.checkCancellation()
-        if let current = ServerDirectory.shared.server(id: server.id), current.accessToken == server.accessToken {
-            ServerDirectory.shared.setEndpoint(best.uri, for: server.id)
-        }
         return best.uri
     }
 
     /// `/identity` needs no sign-in, so the token isn't sent to an address not yet known to be this server.
-    static func probe(uri: String, timeout: TimeInterval, expectedID: String?) async -> Bool {
+    static func probe(uri: String, timeout: TimeInterval, expectedID: String?, requireID: Bool = false) async -> Bool {
         if let expectedID, expectedID.hasPrefix(JellyfinBridge.idPrefix) {
             return await probeJellyfin(uri: uri, timeout: timeout, expectedID: String(expectedID.dropFirst(JellyfinBridge.idPrefix.count)))
         }
@@ -66,7 +114,7 @@ enum ConnectionResolver {
             guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return false }
             guard let expectedID else { return true }
             let container = try JSONDecoder().decode(PlexResponse.self, from: data).MediaContainer
-            return container.machineIdentifier == nil || container.machineIdentifier == expectedID
+            return container.machineIdentifier == expectedID || (!requireID && container.machineIdentifier == nil)
         } catch {
             return false
         }

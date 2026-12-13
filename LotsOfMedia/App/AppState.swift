@@ -69,9 +69,20 @@ final class AppState {
         set { MediaPreferences.shared.videoQuality = newValue }
     }
 
+    var effectiveVideoQuality: StreamingQuality {
+        let network = NetworkMonitor.shared
+        if network.isConstrained { return .limited(streamingQuality, to: .q05) }
+        let relay = selectedServer?.connections.first { $0.uri == api?.baseURL.absoluteString }?.relay == true
+        if network.usesCellular || network.isExpensive || relay {
+            return .limited(streamingQuality, to: .q1)
+        }
+        return streamingQuality
+    }
+
     var selectedServer: PlexServer? { servers.first { $0.id == selectedServerID } }
     var isSignedIn: Bool { accountToken != nil }
-    var needsOnboarding: Bool { accountToken == nil && servers.isEmpty }
+    var needsOnboarding: Bool { accountToken == nil && (servers.isEmpty || switchingPlexAccount) }
+    private var switchingPlexAccount = false
     /// Signed out but chose to keep using downloads offline (instead of signing in).
     var browsingDownloadsOnly = false
     /// The next Plex sign-in asks for an account instead of reusing the browser's saved one.
@@ -81,6 +92,7 @@ final class AppState {
     /// offline (requests are then answered from the library cache).
     var browseAPI: PlexServerAPI? { api ?? selectedServerID.flatMap { ServerDirectory.shared.api(for: $0) } }
     var currentUserID: String? { user?.uuid ?? UserDefaults.standard.string(forKey: "currentUserUUID") }
+    var mediaOwnerID: String? { selectedServerID.map { DownloadRecord.playbackUserID(serverID: $0, plexUserID: currentUserID) } ?? currentUserID }
     var currentHomeUser: PlexHomeUser? { homeUsers.first { $0.uuid == currentUserID } }
     /// Plex Home profiles belong to the Plex account: not offered while a Jellyfin server is in use.
     var canSwitchUsers: Bool { homeUsers.count > 1 && selectedServer?.isJellyfin != true }
@@ -173,6 +185,7 @@ final class AppState {
         servers = ServerDirectory.shared.servers
         Keychain.set(token, for: "accountToken")
         accountToken = token
+        switchingPlexAccount = false
         setUser(user)
         if selectedServer == nil { select(serverID: servers.first(where: \.owned)?.id ?? servers.first?.id) }
         contentVersion += 1
@@ -180,6 +193,7 @@ final class AppState {
 
     /// Signs out and goes to sign-in for a different Plex account. Downloads stay on the device.
     func switchAccount() {
+        switchingPlexAccount = true
         signOut()
         signInFresh = true
     }
@@ -211,11 +225,11 @@ final class AppState {
         homeUsers = []
         UserDefaults.standard.removeObject(forKey: "currentUserUUID")
         DownloadManager.shared.activeUserID = nil
-        ServerDirectory.shared.removeAll()
-        servers = []
-        select(serverID: nil)
-        api = nil
-        status = .idle
+        ServerDirectory.shared.replaceSessionServers([])
+        servers = ServerDirectory.shared.servers
+        select(serverID: selectedServer?.id ?? servers.first?.id)
+        contentVersion += 1
+        if selectedServer != nil, !switchingPlexAccount { Task { await connect() } }
     }
 
     func refreshServers() async {
@@ -258,8 +272,26 @@ final class AppState {
         await connect()
     }
 
+    private func invalidateSession(for id: String) {
+        if AudioPlayer.shared.queue.contains(where: { $0.serverID == id }) { AudioPlayer.shared.stop() }
+        if selectedServerID == id {
+            connectTask?.cancel()
+            connectTask = nil
+            sessionGeneration = UUID()
+            api = nil
+            status = .idle
+        }
+        if TopShelfSnapshot.load()?.serverID == id {
+            TopShelfSnapshot.clear()
+            WidgetCenter.shared.reloadTimelines(ofKind: "ContinueWatching")
+        }
+        contentVersion += 1
+    }
+
     /// A Jellyfin server just signed in to: saved, selected and connected.
     func addJellyfinServer(_ server: PlexServer) async {
+        switchingPlexAccount = false
+        if ServerDirectory.shared.server(id: server.id) != nil { invalidateSession(for: server.id) }
         ServerDirectory.shared.upsert(server)
         DownloadManager.shared.refreshProgressOwnership()
         if let uri = server.connections.first?.uri { ServerDirectory.shared.setEndpoint(uri, for: server.id) }
@@ -269,6 +301,7 @@ final class AppState {
     }
 
     func removeServer(_ id: String) {
+        invalidateSession(for: id)
         if let server = ServerDirectory.shared.server(id: id), server.isJellyfin { Task { await JellyfinAuth.signOut(server) } }
         ServerDirectory.shared.remove(id: id)
         servers = ServerDirectory.shared.servers
@@ -279,39 +312,53 @@ final class AppState {
     }
 
     func select(serverID: String?) {
+        if serverID != selectedServerID {
+            TopShelfSnapshot.clear()
+            WidgetCenter.shared.reloadTimelines(ofKind: "ContinueWatching")
+        }
         selectedServerID = serverID
         api = nil
         status = .idle
     }
 
     @ObservationIgnored private var connectTask: Task<Void, Never>?
+    @ObservationIgnored private var connectAttempt: UUID?
+    @ObservationIgnored private var connectPath: Int?
+    @ObservationIgnored private var connectServerID: String?
 
-    /// Network changes, foregrounding and launch can all ask to connect at once;
-    /// they share one in-flight attempt instead of racing each other.
+    /// Network changes, foregrounding and launch share an attempt for the same server and path.
     func connect() async {
-        if let running = connectTask {
+        let path = NetworkMonitor.shared.pathGeneration
+        if let running = connectTask, connectPath == path, connectServerID == selectedServerID {
             await running.value
-            // Done if that attempt was for the server that's selected now.
-            if selectedServer == nil || (api?.serverID == selectedServerID && status == .connected) { return }
+            return
         }
         let generation = sessionGeneration
+        connectTask?.cancel()
+        let attempt = UUID()
+        connectAttempt = attempt
+        connectPath = path
+        connectServerID = selectedServerID
         let task = Task { await performConnect() }
         connectTask = task
         await task.value
-        if generation == sessionGeneration { connectTask = nil }
+        if generation == sessionGeneration, connectAttempt == attempt { connectTask = nil }
     }
 
     private func performConnect() async {
+        guard !Task.isCancelled else { return }
         let generation = sessionGeneration
         guard let server = selectedServer else { status = .idle; return }
         guard NetworkMonitor.shared.isConnected else {
             status = .failed("No network connection")
             return
         }
+        let path = NetworkMonitor.shared.pathGeneration
         status = .connecting
         do {
             let uri = try await ConnectionResolver.resolve(server)
-            guard generation == sessionGeneration, !Task.isCancelled, server.id == selectedServerID, let url = URL(string: uri) else { return }
+            guard generation == sessionGeneration, !Task.isCancelled, server.id == selectedServerID,
+                  path == NetworkMonitor.shared.pathGeneration, let url = URL(string: uri) else { return }
             api = PlexServerAPI(baseURL: url, token: server.accessToken, serverID: server.id)
             isLocalConnection = server.connections.first { $0.uri == uri }?.local ?? Self.looksLocal(url)
             status = .connected
@@ -325,7 +372,8 @@ final class AppState {
             }
             DownloadManager.shared.pump()
         } catch {
-            guard generation == sessionGeneration, !Task.isCancelled, server.id == selectedServerID else { return }
+            guard generation == sessionGeneration, !Task.isCancelled, server.id == selectedServerID,
+                  path == NetworkMonitor.shared.pathGeneration else { return }
             // Keep a best-effort API so cached endpoints can still be tried.
             api = ServerDirectory.shared.api(for: server.id)
             status = .failed(error.localizedDescription)
@@ -437,25 +485,34 @@ final class AppState {
 
     // MARK: Playback
 
-    func play(_ item: PlexMetadata, serverID: String? = nil, fromStart: Bool = false, queue: [PlexMetadata] = []) {
+    func play(_ item: PlexMetadata, serverID: String? = nil, fromStart: Bool = false, queue: [PlexMetadata] = [], localFilesOnly: Bool = false) {
         Haptics.tap()
         let sid = serverID ?? selectedServerID ?? ""
         let request = playRequest(item, serverID: sid, fromStart: fromStart)
+        guard !localFilesOnly || request.localURL != nil else {
+            actionError = "This version is unavailable offline. Repair the download or turn off Travel Mode."; return
+        }
         let upNext = queue.filter(\.isPlayableVideo).map { playRequest($0, serverID: sid, fromStart: false) }
+            .filter { !localFilesOnly || $0.localURL != nil }
         let playback = VideoPresenter.present(request, upNext: upNext, app: self)
         activeVideoPlayback = playback
         // Episodes roll into the rest of the season, like the Plex apps.
-        if queue.isEmpty, item.kind == .episode, let playback {
-            Task { playback.enqueue(await laterEpisodes(after: item, serverID: sid).map { playRequest($0, serverID: sid, fromStart: true) }) }
+        if !localFilesOnly, queue.isEmpty, item.kind == .episode, let playback {
+            Task {
+                let episodes = await laterEpisodes(after: item, serverID: sid)
+                guard activeVideoPlayback === playback,
+                      request.progressUserID == DownloadRecord.playbackUserID(serverID: sid, plexUserID: currentUserID) else { return }
+                playback.enqueue(episodes.map { playRequest($0, serverID: sid, fromStart: true) })
+            }
         }
     }
 
     /// Play a list in order (playlists). `shuffle` randomizes the order.
-    func playAll(_ items: [PlexMetadata], serverID: String? = nil, shuffle: Bool = false) {
+    func playAll(_ items: [PlexMetadata], serverID: String? = nil, shuffle: Bool = false, localFilesOnly: Bool = false) {
         var list = items.filter(\.isPlayableVideo)
         if shuffle { list.shuffle() }
         guard let first = list.first else { return }
-        play(first, serverID: serverID, fromStart: shuffle, queue: Array(list.dropFirst()))
+        play(first, serverID: serverID, fromStart: shuffle, queue: Array(list.dropFirst()), localFilesOnly: localFilesOnly)
     }
 
     private func playRequest(_ item: PlexMetadata, serverID sid: String, fromStart: Bool) -> VideoPlayRequest {
@@ -470,15 +527,18 @@ final class AppState {
                                 downloadID: local == nil ? nil : record?.id)
     }
 
-    private func laterEpisodes(after episode: PlexMetadata, serverID: String) async -> [PlexMetadata] {
+    func laterEpisodes(after episode: PlexMetadata, serverID: String) async -> [PlexMetadata] {
         let isLater: (PlexMetadata) -> Bool = {
             ($0.parentIndex ?? 0, $0.index ?? 0) > (episode.parentIndex ?? 0, episode.index ?? 0)
         }
-        if isOnline, let api, let later = try? await api.episodes(after: episode, limit: 10) {
+        if NetworkMonitor.shared.isConnected, isOnline || serverID != selectedServerID,
+           let source = ServerDirectory.shared.api(for: serverID),
+           let later = try? await source.episodes(after: episode, limit: 10), ServerDirectory.shared.authorizes(source) {
             return later
         }
+        guard let show = episode.grandparentRatingKey else { return [] }
         return DownloadManager.shared.records
-            .filter { $0.state == .completed && $0.serverID == serverID && $0.metadata.grandparentRatingKey == episode.grandparentRatingKey }
+            .filter { $0.state == .completed && $0.serverID == serverID && $0.metadata.grandparentRatingKey == show }
             .map(\.metadata).filter(isLater)
             .sorted { ($0.parentIndex ?? 0, $0.index ?? 0) < ($1.parentIndex ?? 0, $1.index ?? 0) }
     }

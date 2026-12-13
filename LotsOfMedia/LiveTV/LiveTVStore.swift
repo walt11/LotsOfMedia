@@ -528,3 +528,29 @@ enum RecordingConflict {
         return points.contains { time in overlaps.filter { $0.beginsAt <= time && time < $0.endsAt }.count >= tuners }
     }
 }
+
+
+/// Plex identifies live playback by server and client, even across controller lifetimes.
+/// Retain every outstanding teardown until it finishes so a later tune cannot inherit it.
+@MainActor
+enum LiveSessionGate {
+    private static var pending: [String: [UUID: Task<Void, Never>]] = [:]
+
+    static func register(_ task: Task<Void, Never>, for api: PlexServerAPI) {
+        let id = UUID(), server = api.serverID
+        pending[server, default: [:]][id] = task
+        Task {
+            await task.value
+            pending[server]?[id] = nil
+            if pending[server]?.isEmpty == true { pending[server] = nil }
+        }
+    }
+
+    static func wait(for api: PlexServerAPI) async {
+        let server = api.serverID
+        while let (id, task) = pending[server]?.first {
+            await task.value
+            pending[server]?[id] = nil
+        }
+    }
+}

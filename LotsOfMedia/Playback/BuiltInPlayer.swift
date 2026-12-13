@@ -49,6 +49,11 @@ protocol ExternalPlaybackControls: AnyObject {
 /// The Up Next queue of whichever video player is showing.
 @MainActor
 protocol VideoQueueing: AnyObject {
+    var sleepTarget: any PlaybackSleepTarget { get }
+    var request: VideoPlayRequest { get }
+    var upNext: [VideoPlayRequest] { get }
+    func removeUpcoming(at offsets: IndexSet)
+    func moveUpcoming(from offsets: IndexSet, to destination: Int)
     func enqueue(_ requests: [VideoPlayRequest])
     func playNext(_ next: VideoPlayRequest)
 }
@@ -62,7 +67,7 @@ final class BuiltInPlaybackClock: ObservableObject {
 }
 
 @MainActor
-final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlayerDelegate, ExternalPlaybackControls, VideoQueueing {
+final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlayerDelegate, ExternalPlaybackControls, VideoQueueing, PlaybackSleepTarget {
     struct Track: Identifiable, Hashable { let id: Int32; let name: String }
 
     let mediaPlayer = VLCMediaPlayer()
@@ -82,11 +87,29 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
     @Published var speed: Float = 1 { didSet { mediaPlayer.rate = speed } }
     /// Thumbnails for the scrubber, when the server made them.
     @Published private(set) var previews: ScrubPreviews?
+    @Published private(set) var chapters: [PlexChapter] = []
+    private var previewItem: PlexMetadata?
+    private var previewTask: Task<Void, Never>?
+    private var cellularBlocked = false
+    var sleepTarget: any PlaybackSleepTarget { self }
+    func pauseForSleep() { remotePause() }
+    var diagnosticsInput: DiagnosticsBuilder.Input {
+        let local = request.localURL != nil
+        let converting = recoveryQuality != nil
+        return .init(item: item, serverID: request.serverID,
+                     mode: local ? "Downloaded" : (converting ? "Server conversion" : "Direct Play"),
+                     isDownloaded: local, isConverting: converting,
+                     transcodeSessionID: converting ? sessionID : nil,
+                     qualitySetting: (recoveryQuality ?? .original).label, playerItem: nil,
+                     error: errorMessage, player: "Built-in player (VLC)")
+    }
     /// Sound later (positive) or earlier (negative) than the picture, to fix lip sync.
     @Published var audioDelayMs = 0 { didSet { mediaPlayer.currentAudioPlaybackDelay = audioDelayMs * 1000 } }
 
     /// Called when the last item ends (the screen closes).
     var onFinished: (() -> Void)?
+    var handOffIfNeeded: ((VideoPlayRequest, [VideoPlayRequest]) -> Bool)?
+    private var transition = PlaybackTransitionGate()
 
     private var userID: String? { request.progressUserID }
     /// The request's item, or a fresher copy once the remembered languages are set on the server.
@@ -97,9 +120,19 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
     private var skipTarget: Int?
     private var lastReport = Date.distantPast
     private var lastState = ""
-    private var tracksApplied = false
+    private var audioApplied = false
+    private var subtitleApplied = false
+    private var sidecarsAttached = false
+    private var sidecars: [(id: Int, url: URL)] = []
+    private var selectedSidecar: Int?
+    private var lastTrackCounts: (Int32, Int32)?
     private var stopped = false
     private var backgroundObserver: NSObjectProtocol?
+    private let stallWatch = PlaybackStallWatch()
+    private var recoveryTask: Task<Void, Never>?
+    private var recoveryQuality: StreamingQuality?
+    private var recoveryAttempts = 0
+    private var playbackRequested = false
 
     init(request: VideoPlayRequest, upNext: [VideoPlayRequest] = []) {
         self.request = request
@@ -116,12 +149,63 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
         mediaPlayer.drawable = drawable
         // No picture-in-picture here, so pause rather than drawing video in the background.
         backgroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.mediaPlayer.pause() }
+            MainActor.assumeIsolated { self?.remotePause() }
         }
+        monitorConnection()
         load(request)
     }
 
+    private func monitorConnection() {
+        guard !stopped else { return }
+        withObservationTracking {
+            _ = NetworkMonitor.shared.pathGeneration
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self, !self.stopped else { return }
+                self.monitorConnection()
+                if self.request.localURL == nil, !MediaPreferences.shared.streamAllowed(.watch) {
+                    self.stopCellularStream()
+                } else if self.cellularBlocked && NetworkMonitor.shared.isConnected {
+                    self.errorMessage = nil
+                }
+            }
+        }
+    }
+
+    private func stopCellularStream() {
+        guard !cellularBlocked else { return }
+        cellularBlocked = true
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        previewTask?.cancel()
+        stallWatch.cancel()
+        report(force: true, state: "paused")
+        closeConversion()
+        playbackRequested = false
+        isBuffering = false
+        isPlaying = false
+        mediaPlayer.stop()
+        errorMessage = "Video streaming over cellular is off. Connect to Wi-Fi to resume."
+    }
+
+    func loadPreviewsIfNeeded() {
+        guard let api, !stopped, previewTask == nil, previews == nil,
+              NetworkMonitor.shared.isConnected, MediaPreferences.shared.streamAllowed(.watch) else { return }
+        let source = previewItem ?? item, id = request.id
+        previewTask = Task { [weak self] in
+            let loaded = await ScrubPreviews.load(api: api, item: source)
+            guard !Task.isCancelled, let self, !self.stopped, self.request.id == id else { return }
+            self.previews = loaded
+        }
+    }
+
     private func load(_ r: VideoPlayRequest) {
+        closeConversion()
+        stallWatch.cancel()
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        recoveryQuality = nil
+        recoveryAttempts = 0
         request = r
         item = r.item
         api = ServerDirectory.shared.api(for: r.serverID)
@@ -129,7 +213,6 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
         markers = r.item.markers
         durationMs = r.item.duration ?? 0
         timeMs = r.startMs
-        tracksApplied = false
         audioTracks = []
         subtitleTracks = []
         skipLabel = nil
@@ -137,17 +220,21 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
         errorMessage = nil
         isBuffering = true
         previews = nil
+        cellularBlocked = false
+        previewTask?.cancel()
+        previewTask = nil
+        previewItem = nil
+        chapters = r.item.chapters
 
         // Switch to the remembered languages first, so the file opens on them.
         let prefs = MediaPreferences.shared, scope = preferenceScope
-        if r.localURL == nil, let api, let partID = r.item.primaryPart?.id,
+        if r.localURL == nil, let api,
            let change = LanguagePreference.change(for: r.item.primaryPart, audio: prefs.preferredAudioLanguage(scope: scope),
                                                   subtitle: prefs.preferredSubtitleLanguage(scope: scope)) {
             Task {
-                try? await api.selectStreams(partID: partID, audioStreamID: change.audioStreamID, subtitleStreamID: change.subtitleStreamID)
-                let fresh = (try? await LibraryCache.$requireFresh.withValue(true) { try await api.metadata(r.item.ratingKey) }) ?? nil
+                let selected = await api.playbackSelection(r.item, applying: change)
                 guard !stopped, request.id == r.id else { return }
-                if let fresh { item = fresh.usingPlaybackVersion(of: r.item) }
+                item = selected
                 open(r)
             }
         } else {
@@ -155,25 +242,31 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
         }
 
         // Fresh metadata brings intro/credit markers.
-        if r.localURL == nil || NetworkMonitor.shared.isConnected, let api {
+        if NetworkMonitor.shared.isConnected, MediaPreferences.shared.streamAllowed(.watch), let api {
             Task { [ratingKey = r.item.ratingKey] in
-                guard let fresh = try? await api.metadata(ratingKey), request.item.ratingKey == ratingKey else { return }
+                guard let fresh = try? await api.metadata(ratingKey), !stopped, request.id == r.id else { return }
                 markers = fresh.markers
-                let loaded = await ScrubPreviews.load(api: api, item: fresh)
-                if request.item.ratingKey == ratingKey { previews = loaded }
+                chapters = fresh.chapters
+                previewItem = fresh.usingPlaybackVersion(of: item)
             }
         }
     }
 
     private var preferenceScope: String { MediaPreferences.scope(user: userID, server: request.serverID) }
 
-    private func open(_ r: VideoPlayRequest) {
-        guard let url = r.localURL ?? api.flatMap({ PlaybackDecider.directURL(api: $0, item: item) }) else {
+    private func open(_ r: VideoPlayRequest, startMs: Int? = nil) {
+        let url = r.localURL ?? api.flatMap { api in
+            guard let quality = recoveryQuality else { return PlaybackDecider.directURL(api: api, item: item) }
+            let burn = item.primaryPart?.selectedSubtitle.flatMap { $0.isSidecarText ? nil : $0.id }
+            return PlaybackDecider.transcodeURL(api: api, item: item, quality: quality, sessionID: sessionID,
+                                                isLocal: false, burnSubtitleID: burn, allowHEVC: false)
+        }
+        guard let url else {
             errorMessage = "Server unavailable."
             return
         }
         guard url.isFileURL || MediaPreferences.shared.streamAllowed(.watch) else {
-            errorMessage = "Watch streaming over cellular is disabled in Playback Preferences."
+            stopCellularStream()
             return
         }
         let media = VLCMedia(url: url)
@@ -184,32 +277,100 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
             media.addOption(":deinterlace=1")
             media.addOption(":deinterlace-mode=yadif")
         }
-        if r.startMs > 0 { media.addOption(":start-time=\(Double(r.startMs) / 1000)") }
+        let start = startMs ?? r.startMs
+        if start > 0 { media.addOption(":start-time=\(Double(start) / 1000)") }
         // Open on the chosen audio track rather than switching once playing: switching right
         // after a resume restarts the audio decoder mid-seek, which can leave it out of sync.
-        if let n = VLCTrackChoice.audioIndex(in: item) { media.addOption(":audio-track=\(n)") }
+        if recoveryQuality == nil, let n = VLCTrackChoice.audioIndex(in: item) { media.addOption(":audio-track=\(n)") }
+        let selected = item.primaryPart?.selectedSubtitle
+        let burned = recoveryQuality != nil && selected?.isSidecarText == false ? selected?.id : nil
+        sidecars = sidecarSubtitles(r).filter { $0.id != burned }
+        let savedChoice = r.downloadID.flatMap { id in DownloadManager.shared.records.first { $0.id == id }?.subtitleFiles.first(where: \.selected)?.streamID }
+        let chosenID = savedChoice ?? selected?.id
+        selectedSidecar = sidecars.first { $0.id == chosenID }?.id
+        audioApplied = false
+        subtitleApplied = false
+        sidecarsAttached = false
+        lastTrackCounts = nil
         mediaPlayer.media = media
+        playbackRequested = true
         mediaPlayer.play()
+        if !url.isFileURL {
+            stallWatch.start(position: { [weak self] in
+                guard let self, self.playbackRequested, !self.stopped else { return nil }
+                return Double(self.timeMs) / 1000
+            }, stalled: { [weak self] in self?.recoverStream() })
+        }
         mediaPlayer.rate = speed
         mediaPlayer.currentAudioPlaybackDelay = audioDelayMs * 1000
-        for sub in sidecarSubtitles(r) { mediaPlayer.addPlaybackSlave(sub, type: .subtitle, enforce: false) }
         updateNowPlaying()
     }
 
     /// Subtitle files outside the video: the server's sidecar files, or ones saved with a download.
-    private func sidecarSubtitles(_ r: VideoPlayRequest) -> [URL] {
+    private func sidecarSubtitles(_ r: VideoPlayRequest) -> [(id: Int, url: URL)] {
         if r.localURL != nil, let id = r.downloadID, let rec = DownloadManager.shared.records.first(where: { $0.id == id }) {
-            return rec.subtitleFiles.map { DownloadStore.directory(for: rec.id).appendingPathComponent($0.fileName) }
+            return rec.subtitleFiles.map { ($0.streamID, DownloadStore.directory(for: rec.id).appendingPathComponent($0.fileName)) }
         }
         guard let api else { return [] }
         return (item.primaryPart?.subtitleStreams ?? []).compactMap { s in
-            s.key.map { api.url($0, query: PlexClient.queryItems(token: api.token)) }
+            s.key.map { (s.id, api.url($0, query: PlexClient.queryItems(token: api.token))) }
+        }
+    }
+
+    private func closeConversion() {
+        guard recoveryQuality != nil, let api else { return }
+        let sid = sessionID
+        Task { await api.stopTranscode(sessionID: sid) }
+    }
+
+    private func recoverStream() {
+        guard !stopped, playbackRequested, recoveryTask == nil else { return }
+        stallWatch.cancel()
+        guard request.localURL == nil, let api, recoveryAttempts < 3 else {
+            playbackRequested = false
+            isBuffering = false
+            errorMessage = request.localURL != nil ? "This download couldn't be played." : "The connection is too slow to continue."
+            return
+        }
+        let id = request.id, position = max(0, timeMs)
+        recoveryAttempts += 1
+        isBuffering = true
+        recoveryTask = Task { [weak self] in
+            let route = (try? await ConnectionResolver.playbackRoute(replacing: api)) ?? api
+            guard let self, !Task.isCancelled, !self.stopped, self.request.id == id else { return }
+            guard self.playbackRequested, ServerDirectory.shared.authorizes(api) else {
+                self.recoveryTask = nil
+                return
+            }
+            let prefs = MediaPreferences.shared
+            let scope = self.preferenceScope
+            var selected = self.item
+            if let change = LanguagePreference.change(for: selected.primaryPart,
+                                                       audio: prefs.preferredAudioLanguage(scope: scope),
+                                                       subtitle: prefs.preferredSubtitleLanguage(scope: scope)) {
+                selected = await route.playbackSelection(selected, applying: change)
+            }
+            guard !Task.isCancelled, !self.stopped, self.request.id == id else { return }
+            self.recoveryTask = nil
+            guard self.playbackRequested, ServerDirectory.shared.authorizes(api) else { return }
+            self.item = selected
+            self.closeConversion()
+            self.api = route
+            self.sessionID = UUID().uuidString
+            let network = NetworkMonitor.shared
+            var cap = (self.recoveryQuality ?? .original).lowerForStall
+            if network.usesCellular || network.isExpensive { cap = .limited(cap, to: .q1) }
+            if network.isConstrained { cap = .limited(cap, to: .q05) }
+            self.recoveryQuality = cap
+            self.audioTracks = []
+            self.subtitleTracks = []
+            self.open(self.request, startMs: position)
         }
     }
 
     // MARK: Controls
 
-    func togglePlay() { mediaPlayer.isPlaying ? mediaPlayer.pause() : mediaPlayer.play() }
+    func togglePlay() { playbackRequested ? remotePause() : remotePlay() }
     func skip(seconds: Int) {
         if seconds >= 0 { mediaPlayer.jumpForward(Int32(seconds)) } else { mediaPlayer.jumpBackward(Int32(-seconds)) }
     }
@@ -222,6 +383,7 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
 
     /// The viewer picked this in the menu: it's also remembered for what plays next.
     func chooseAudio(_ id: Int32) {
+        audioApplied = true
         selectAudio(id)
         guard let part = item.primaryPart, let n = audioTracks.firstIndex(where: { $0.id == id }),
               let code = VLCTrackChoice.audioLanguage(atPosition: n, in: part) else { return }
@@ -229,10 +391,12 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
     }
 
     func chooseSubtitle(_ id: Int32) {
+        subtitleApplied = true
         selectSubtitle(id)
         if id < 0 { return MediaPreferences.shared.rememberSubtitle(languageCode: nil, scope: preferenceScope) }
-        guard let part = item.primaryPart, let n = subtitleTracks.firstIndex(where: { $0.id == id }),
-              let code = VLCTrackChoice.subtitleLanguage(atPosition: n, in: part) else { return }
+        guard let part = item.primaryPart, let n = subtitleTracks.firstIndex(where: { $0.id == id }) else { return }
+        let ids = part.subtitleStreams.filter { $0.key == nil }.map(\.id) + sidecars.map(\.id)
+        guard ids.count == subtitleTracks.count, let code = part.subtitleStreams.first(where: { $0.id == ids[n] })?.languageCode else { return }
         MediaPreferences.shared.rememberSubtitle(languageCode: code, scope: preferenceScope)
     }
 
@@ -254,6 +418,16 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
         upNext.insert(next, at: 0)
     }
 
+    func removeUpcoming(at offsets: IndexSet) {
+        guard offsets.allSatisfy({ upNext.indices.contains($0) }) else { return }
+        upNext.remove(atOffsets: offsets)
+    }
+
+    func moveUpcoming(from offsets: IndexSet, to destination: Int) {
+        guard offsets.allSatisfy({ upNext.indices.contains($0) }), (0...upNext.count).contains(destination) else { return }
+        upNext.move(fromOffsets: offsets, toOffset: destination)
+    }
+
     // MARK: VLC events (delivered on the main thread)
 
     nonisolated func mediaPlayerStateChanged(_ aNotification: Notification) {
@@ -265,14 +439,16 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
     }
 
     private func stateChanged() {
-        guard !stopped else { return }
+        guard !stopped, !cellularBlocked else { return }
         switch mediaPlayer.state {
         case .playing:
             isPlaying = true
             isBuffering = false
+            attachSidecarsIfNeeded()
             refreshTracks()
             report(force: true)
         case .paused:
+            playbackRequested = false
             isPlaying = false
             report(force: true)
         case .buffering:
@@ -280,10 +456,11 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
         case .esAdded:
             refreshTracks()
         case .ended:
-            Task { await finishItem() }
+            stallWatch.cancel()
+            let id = request.id
+            Task { await finishItem(id) }
         case .error:
-            isBuffering = false
-            errorMessage = request.localURL != nil ? "This download couldn't be played." : "This video couldn't be played. Check your connection, or turn off the built-in player in Playback Preferences to let your server convert it."
+            recoverStream()
         default:
             break
         }
@@ -292,6 +469,8 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
 
     private func timeChanged() {
         guard !stopped else { return }
+        attachSidecarsIfNeeded()
+        refreshTracks()
         timeMs = Int(mediaPlayer.time.intValue)
         if let length = mediaPlayer.media?.length.intValue, length > 0 { durationMs = Int(length) }
         if isBuffering { isBuffering = false }
@@ -299,7 +478,19 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
         report(force: false)
     }
 
+    /// VLC registers slaves against its active input. Select the exact requested file as it is attached.
+    private func attachSidecarsIfNeeded() {
+        guard !sidecarsAttached else { return }
+        sidecarsAttached = true
+        for sidecar in sidecars {
+            mediaPlayer.addPlaybackSlave(sidecar.url, type: .subtitle, enforce: !subtitleApplied && sidecar.id == selectedSidecar)
+        }
+    }
+
     private func refreshTracks() {
+        let counts = (mediaPlayer.numberOfAudioTracks, mediaPlayer.numberOfSubtitlesTracks)
+        if let lastTrackCounts, lastTrackCounts == counts { return }
+        lastTrackCounts = counts
         func tracks(_ names: [Any]?, _ ids: [Any]?) -> [Track] {
             let n = (names as? [String]) ?? []
             let i = (ids as? [NSNumber])?.map(\.int32Value) ?? []
@@ -314,22 +505,23 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
 
     /// Starts on the audio and subtitle tracks chosen in Plex (matched by position in the file).
     private func applyPlexTrackChoices() {
-        guard !tracksApplied, !audioTracks.isEmpty, let part = item.primaryPart else { return }
-        tracksApplied = true
-        let audio = part.audioStreams
-        // Usually already open on it (see load); only switch when VLC picked another.
-        if let chosen = part.selectedAudio, let n = audio.firstIndex(where: { $0.id == chosen.id }), audioTracks.indices.contains(n),
-           audioTracks[n].id != mediaPlayer.currentAudioTrackIndex {
-            selectAudio(audioTracks[n].id)
-        }
-        let embedded = part.subtitleStreams.filter { $0.key == nil }
-        if let chosen = part.selectedSubtitle {
-            if let n = embedded.firstIndex(where: { $0.id == chosen.id }), subtitleTracks.indices.contains(n) {
-                selectSubtitle(subtitleTracks[n].id)
-            } else if chosen.key != nil, let last = subtitleTracks.last {
-                selectSubtitle(last.id)   // a sidecar file, added after the embedded tracks
+        guard let part = item.primaryPart else { return }
+        if !audioApplied, !audioTracks.isEmpty {
+            if let chosen = part.selectedAudio, let n = part.audioStreams.firstIndex(where: { $0.id == chosen.id }),
+               audioTracks.indices.contains(n), audioTracks[n].id != currentAudio {
+                selectAudio(audioTracks[n].id)
             }
+            audioApplied = true
         }
+        guard !subtitleApplied, selectedSidecar == nil, !subtitleTracks.isEmpty else { return }
+        let embedded = part.subtitleStreams.filter { $0.key == nil }
+        if recoveryQuality == nil, let chosen = part.selectedSubtitle, let n = embedded.firstIndex(where: { $0.id == chosen.id }) {
+            guard subtitleTracks.indices.contains(n) else { return }
+            selectSubtitle(subtitleTracks[n].id)
+        } else {
+            selectSubtitle(-1)
+        }
+        subtitleApplied = true
     }
 
     private func updateSkip() {
@@ -339,12 +531,24 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
         skipTarget = m?.endTimeOffset
     }
 
-    private func finishItem() async {
+    func finishItem(_ id: UUID) async {
+        guard !stopped, id == request.id, transition.begin(id) else { return }
+        // Hold the gate through dismissal on the last item or when handing off to Apple’s player.
         let final = report(force: true, state: "stopped")
         if let final { await PlaybackReportDeadline.wait(for: final) }
-        guard !stopped else { return }
+        guard !stopped, id == request.id else { return }
+        if PlaybackSleepTimer.shared.consumeEnd(for: self) {
+            onFinished?()
+            return
+        }
         if !upNext.isEmpty {
-            load(upNext.removeFirst())
+            let next = upNext.removeFirst()
+            if handOffIfNeeded?(next, upNext) == true {
+                upNext.removeAll()
+                return
+            }
+            transition.end(id)
+            load(next)
         } else {
             onFinished?()
         }
@@ -363,9 +567,9 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
             DownloadManager.shared.recordOfflineProgress(id, positionMs: pos, durationMs: dur, userID: userID)
         }
         guard let api else { return nil }
-        let item = request.item, sid = sessionID
+        let item = request.item, sid = sessionID, converting = recoveryQuality != nil
         return Task.detached {
-            try? await api.timeline(ratingKey: item.ratingKey, key: item.key, state: state, timeMs: pos, durationMs: dur, sessionID: sid)
+            try? await api.timeline(ratingKey: item.ratingKey, key: item.key, state: state, timeMs: pos, durationMs: dur, sessionID: sid, isTranscoding: converting)
         }
     }
 
@@ -373,6 +577,11 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
         guard !stopped else { return }
         let final = report(force: true, state: "stopped")
         stopped = true
+        if PlaybackSleepTimer.shared.isSet(for: self) { PlaybackSleepTimer.shared.cancel() }
+        previewTask?.cancel()
+        stallWatch.cancel()
+        recoveryTask?.cancel()
+        closeConversion()
         mediaPlayer.stop()
         mediaPlayer.delegate = nil
         if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
@@ -396,8 +605,20 @@ final class BuiltInPlaybackController: NSObject, ObservableObject, VLCMediaPlaye
         ]
     }
 
-    func remotePlay() { mediaPlayer.play() }
-    func remotePause() { mediaPlayer.pause() }
+    func remotePlay() {
+        guard !stopped else { return }
+        guard request.localURL != nil || MediaPreferences.shared.streamAllowed(.watch) else { return stopCellularStream() }
+        if cellularBlocked {
+            cellularBlocked = false
+            errorMessage = nil
+            sessionID = UUID().uuidString
+            open(request, startMs: timeMs)
+        } else {
+            playbackRequested = true
+            mediaPlayer.play()
+        }
+    }
+    func remotePause() { playbackRequested = false; mediaPlayer.pause() }
     func remoteToggle() { togglePlay() }
     func remoteSeek(toSeconds s: Double) { seek(toMs: Int(s * 1000)) }
     func remoteSkip(seconds: Double) { skip(seconds: Int(seconds)) }
@@ -514,6 +735,8 @@ struct BuiltInPlayerControls: View {
     @State private var pinchStart: CGFloat?
     static let zoomSteps: [CGFloat] = [0.5, 0.75, 1, 1.25, 1.5, 2]
     @State private var hideTask: Task<Void, Never>?
+    @State private var showInfo = false
+    @State private var showQueue = false
 
     var body: some View {
         ZStack {
@@ -562,6 +785,8 @@ struct BuiltInPlayerControls: View {
         }
         .animation(.easeInOut(duration: 0.2), value: visible)
         .onAppear { scheduleHide() }
+        .sheet(isPresented: $showInfo) { PlaybackInfoView(source: .builtIn(playback)) }
+        .sheet(isPresented: $showQueue) { VideoQueueView(playback: playback).preferredColorScheme(.dark) }
         .onChange(of: playback.isPlaying) { _, playing in if playing { scheduleHide() } else { show(autoHide: false) } }
     }
 
@@ -606,6 +831,19 @@ struct BuiltInPlayerControls: View {
                 .accessibilityLabel("Subtitles")
             }
             Menu {
+                Button { showQueue = true } label: { Label("Up Next (\(playback.upNext.count))", systemImage: "list.bullet") }
+                if !playback.chapters.isEmpty {
+                    Menu {
+                        ForEach(Array(playback.chapters.enumerated()), id: \.offset) { i, chapter in
+                            Button(chapter.title.isEmpty ? "Chapter \(i + 1)" : chapter.title) {
+                                playback.seek(toMs: chapter.startTimeOffset)
+                            }
+                        }
+                    } label: { Label("Chapters", systemImage: "list.number") }
+                }
+                SleepTimerMenu(player: playback, endLabel: "End of Current Video")
+                Button { showInfo = true } label: { Label("Playback Info", systemImage: "info.circle") }
+                Divider()
                 Menu {
                     ForEach(VideoPlaybackController.speeds, id: \.self) { s in
                         Button { playback.speed = s } label: { checkLabel(SpeedLabel.text(s), on: s == playback.speed) }
@@ -647,7 +885,7 @@ struct BuiltInPlayerControls: View {
 
     private var scrubber: some View {
         BuiltInScrubber(clock: playback.clock, previews: playback.previews, skip: { playback.skip(seconds: $0) },
-                        seek: { playback.seek(toMs: $0) }, scrubbing: { hideTask?.cancel() }, finished: { scheduleHide() })
+                        seek: { playback.seek(toMs: $0) }, scrubbing: { hideTask?.cancel(); playback.loadPreviewsIfNeeded() }, finished: { scheduleHide() })
             .opacity(playback.errorMessage == nil ? 1 : 0)
     }
 

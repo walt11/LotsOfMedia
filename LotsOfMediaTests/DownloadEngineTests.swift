@@ -200,6 +200,26 @@ final class OfflineProgressRegressionTests: XCTestCase {
         XCTAssertEqual(restored.userProgress, rec.userProgress)
     }
 
+    func testCleanupKeepsTheActualOfflineWatchDateAcrossSyncAndProviderRefresh() throws {
+        var rec = try record()
+        rec.completedAt = Date(timeIntervalSince1970: 100)
+        rec.updateProgress(userID: "A", positionMs: 980, durationMs: 1000, now: Date(timeIntervalSince1970: 1_000_000))
+        let synced = try XCTUnwrap(rec.progress(for: "A"))
+        rec.acknowledgeProgress(userID: "A", revision: synced.revision)
+        var serverItem = rec.metadata
+        serverItem.viewCount = 1
+        serverItem.lastViewedAt = nil
+        rec.applyWatchState(serverItem, userID: "A")
+        XCTAssertEqual(rec.progress(for: "A")?.watchedAt, 1_000_000)
+        serverItem.lastViewedAt = 2_000_000
+        XCTAssertTrue(rec.applyWatchState(serverItem, userID: "A"))
+        XCTAssertEqual(rec.progress(for: "A")?.watchedAt, 2_000_000)
+        serverItem.lastViewedAt = 0  // A provider's unknown-date sentinel.
+        rec.applyWatchState(serverItem, userID: "B")
+        XCTAssertNil(rec.progress(for: "B")?.watchedAt)
+        XCTAssertEqual(rec.progress(for: "A")?.watchedAt, 2_000_000)
+    }
+
     func testAcknowledgementDoesNotClearNewerOrOtherUserProgress() throws {
         var rec = try record()
         rec.updateProgress(userID: "A", positionMs: 100, durationMs: 1000)

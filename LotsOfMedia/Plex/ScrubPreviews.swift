@@ -26,12 +26,19 @@ final class ScrubPreviews {
 
     private let source: Source
     private let api: PlexServerAPI
-    private var tiles: [Int: UIImage] = [:]
-    private var frames: [Int: UIImage] = [:]
+    private let images = NSCache<NSNumber, UIImage>()
+
+    private func cache(_ image: UIImage, index: Int) {
+        guard let cg = image.cgImage else { return }
+        let cost = cg.bytesPerRow * cg.height
+        if cost <= images.totalCostLimit { images.setObject(image, forKey: NSNumber(value: index), cost: cost) }
+    }
 
     private init(source: Source, api: PlexServerAPI) {
         self.source = source
         self.api = api
+        images.totalCostLimit = 16 * 1024 * 1024
+        images.countLimit = 48
     }
 
     /// Previews for the item's chosen version, if the server made them (nil otherwise).
@@ -62,7 +69,9 @@ final class ScrubPreviews {
         for i in 0..<count {
             let start = u32(64 + i * 8 + 4), end = u32(64 + (i + 1) * 8 + 4)
             guard start < end, end <= data.count else { continue }
-            out.append((u32(64 + i * 8) * separation, start..<end))
+            let (ms, overflow) = u32(64 + i * 8).multipliedReportingOverflow(by: separation)
+            guard !overflow else { return nil }
+            out.append((ms, start..<end))
         }
         return out
     }
@@ -72,19 +81,20 @@ final class ScrubPreviews {
         switch source {
         case .bif(let list, let data):
             guard let i = list.lastIndex(where: { $0.ms <= ms }) ?? list.indices.first else { return nil }
-            if let cached = frames[i] { return cached }
+            if let cached = images.object(forKey: NSNumber(value: i)) { return cached }
             let image = UIImage(data: data.subdata(in: list[i].range))
-            frames[i] = image
+            if let image { cache(image, index: i) }
             return image
         case .trickplay(let t):
             let n = min(max(ms / t.intervalMs, 0), max(t.count - 1, 0))
             let tileIndex = n / t.perTile
             let tile: UIImage
-            if let cached = tiles[tileIndex] { tile = cached } else {
+            if let cached = images.object(forKey: NSNumber(value: tileIndex)) { tile = cached } else {
                 let url = api.url("/Videos/\(t.itemID)/Trickplay/\(t.width)/\(tileIndex).jpg",
                                   query: [URLQueryItem(name: "mediaSourceId", value: t.sourceID)], includeToken: true)
                 guard let loaded = await ImageLoader.shared.image(for: url) else { return nil }
-                tiles[tileIndex] = loaded
+                guard !Task.isCancelled else { return nil }
+                cache(loaded, index: tileIndex)
                 tile = loaded
             }
             let pos = n % t.perTile

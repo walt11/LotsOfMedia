@@ -22,4 +22,35 @@ enum LanguagePreference {
         }
         return change == Change() ? nil : change
     }
+
+    /// Mirror the confirmed server selection on the chosen version without another request.
+    static func applying(_ change: Change, to item: PlexMetadata) -> PlexMetadata {
+        guard let part = item.primaryPart else { return item }
+        var selected = item
+        let media = item.primaryMediaIndex
+        for index in part.streams.indices {
+            let stream = part.streams[index]
+            if let audio = change.audioStreamID, stream.streamType == 2 {
+                selected.media[media].parts[0].streams[index].selected = stream.id == audio
+            }
+            if let subtitle = change.subtitleStreamID, stream.streamType == 3 {
+                selected.media[media].parts[0].streams[index].selected = subtitle != 0 && stream.id == subtitle
+            }
+        }
+        return selected
+    }
+}
+
+extension PlexServerAPI {
+    /// Apply the remembered streams before opening media without fetching the item again.
+    func playbackSelection(_ item: PlexMetadata, applying change: LanguagePreference.Change) async -> PlexMetadata {
+        guard let part = item.primaryPart else { return item }
+        do {
+            try await selectStreams(partID: part.id, audioStreamID: change.audioStreamID,
+                                    subtitleStreamID: change.subtitleStreamID, timeout: 4)
+        } catch {
+            return item
+        }
+        return LanguagePreference.applying(change, to: item)
+    }
 }
