@@ -666,17 +666,17 @@ final class TVPlexAddressTests: XCTestCase {
 
     func testNumericAddressesAndExplicitHTTPS() throws {
         for host in ["100.64.0.0", "100.80.0.2", "100.127.255.255"] {
-            let url = try TVPlexRoute.baseURL("  \(host)  ")
+            let url = try PlexRoute.baseURL("  \(host)  ")
             XCTAssertEqual(url.absoluteString, "http://\(host):32400")
-            XCTAssertTrue(TVPlexRoute.isTailscaleIP(url))
+            XCTAssertTrue(PlexRoute.isTailscaleIP(url))
         }
         for host in ["100.63.255.255", "100.128.0.0", "100.80.0.2.invalid", "server.local", "192.168.1.23"] {
-            XCTAssertFalse(TVPlexRoute.isTailscaleIP(try TVPlexRoute.baseURL(host)))
+            XCTAssertFalse(PlexRoute.isTailscaleIP(try PlexRoute.baseURL(host)))
         }
-        XCTAssertEqual(try TVPlexRoute.baseURL("https://100.80.0.2:443/").absoluteString, "https://100.80.0.2:443")
-        XCTAssertEqual(try TVPlexRoute.baseURL("http://100.80.0.2:32400/web").absoluteString, "http://100.80.0.2:32400")
-        XCTAssertThrowsError(try TVPlexRoute.baseURL("http://user@100.80.0.2"))
-        XCTAssertThrowsError(try TVPlexRoute.baseURL("100.80.0.2:32000?token=x"))
+        XCTAssertEqual(try PlexRoute.baseURL("https://100.80.0.2:443/").absoluteString, "https://100.80.0.2:443")
+        XCTAssertEqual(try PlexRoute.baseURL("http://100.80.0.2:32400/web").absoluteString, "http://100.80.0.2:32400")
+        XCTAssertThrowsError(try PlexRoute.baseURL("http://user@100.80.0.2"))
+        XCTAssertThrowsError(try PlexRoute.baseURL("100.80.0.2:32000?token=x"))
     }
 
     func testManualPlexAddressSurvivesRefreshWithoutReplacingServerCredentials() async throws {
@@ -685,7 +685,7 @@ final class TVPlexAddressTests: XCTestCase {
         let lan = PlexConnection(uri: "https://nas.local:32400", local: true, relay: false)
         let prior = PlexServer(name: "Home", clientIdentifier: "NAS", accessToken: "scope",
                                owned: true, connections: [lan], isManual: false)
-        let route = try await TVPlexRoute.verify(address: "100.80.0.2", explicitToken: "", accountToken: "account",
+        let route = try await PlexRoute.verify(address: "100.80.0.2", explicitToken: "", accountToken: "account",
                                                  servers: [prior], session: session)
         XCTAssertEqual(route.api.baseURL.absoluteString, "http://100.80.0.2:32400")
         XCTAssertEqual(route.api.token, "scope")
@@ -708,7 +708,7 @@ final class TVPlexAddressTests: XCTestCase {
         let session = stubSession()
         defer { session.invalidateAndCancel() }
         do {
-            _ = try await TVPlexRoute.verify(address: "100.80.0.3", explicitToken: nil, accountToken: "account",
+            _ = try await PlexRoute.verify(address: "100.80.0.3", explicitToken: nil, accountToken: "account",
                                              servers: [], session: session)
             XCTFail("Rejected Plex credentials should not create a server")
         } catch PlexError.unsupported(let help) {

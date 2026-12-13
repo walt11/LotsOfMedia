@@ -31,9 +31,10 @@ footer{margin-top:56px;padding-top:20px;border-top:1px solid var(--line);font-fa
   <p>Yes. All LotsOfMedia features available on your device are free to use. Live TV and DVR depend on your media server's setup. Plex and Jellyfin have their own account and server requirements.</p>
   <h2>Apple TV</h2>
   <p>Open LotsOfMedia on Apple TV and it shows a short code. On your phone or computer, go to <strong>plex.tv/link</strong>, sign in to Plex and enter the code. Plex Home profiles can switch inside the app. To use Jellyfin, choose the Jellyfin sign-in option. Put LotsOfMedia in the top row of the Home screen to see Continue Watching in the Top Shelf.</p>
-  <h2>Finding a Plex server over Tailscale on Apple TV</h2>
-  <p>Connect Tailscale on the Apple TV and the device running Plex. Open <strong>Settings → Add Plex Server</strong>. Choose a matching server under <em>Tailscale Devices</em>, or use <em>Refresh Server List</em> to check again. LotsOfMedia checks the addresses Plex provides and can look up your Plex server’s name with <a href="https://tailscale.com/docs/features/magicdns">MagicDNS</a>.</p>
-  <p>If the device has a different name, enter its MagicDNS name or Tailscale IPv4 address under <em>Add by address</em>. Include the port if Plex uses a port other than 32400. The optional <em>Load Tailscale Device List</em> button can show other devices. It requires a <a href="https://tailscale.com/docs/features/oauth-clients">Tailscale OAuth client</a> with only <code>devices:core:read</code> permission. Enter its ID and secret on the TV. LotsOfMedia clears the list when you leave this screen and does not save the secret.</p>
+  <h2>Finding a Plex server over Tailscale</h2>
+  <p>Connect Tailscale on your iPhone, iPad or Apple TV and on the device running Plex. On iPhone and iPad, open <strong>Settings → Server → Add Plex Server</strong> and choose a match under <em>Plex Servers on Tailscale</em>. On Apple TV, open <strong>Settings → Add Plex Server</strong> and choose a match under <em>Tailscale Devices</em>. If yours isn’t there, use <em>Refresh Server List</em> to check again. LotsOfMedia checks the addresses Plex provides and can look up your Plex server’s name with <a href="https://tailscale.com/docs/features/magicdns">MagicDNS</a>.</p>
+  <p>If the device has a different name, enter its MagicDNS name or Tailscale IPv4 address under <em>Add by address</em>. Include the port if Plex uses a port other than 32400. The optional <em>Load Tailscale Device List</em> button can show other devices. It requires a <a href="https://tailscale.com/docs/features/oauth-clients">Tailscale OAuth client</a> with only <code>devices:core:read</code> permission. Enter its ID and secret in the app. LotsOfMedia clears the list when you leave this screen and does not save the secret.</p>
+  <p>LotsOfMedia is not affiliated with, endorsed by or sponsored by Tailscale Inc., and does not include Tailscale software. For help with Tailscale itself, such as installing it, signing in or its network settings, see <a href="https://tailscale.com/contact/support">Tailscale’s support page</a>.</p>
   <h2>Weather on Apple TV</h2>
   <p>Open Settings → Home → Menu Weather, search for a U.S. city or ZIP code, and select a match. Select the weather button at the right of the main menu for forecasts from <a href="https://www.weather.gov/documentation/services-web-api">NOAA’s National Weather Service</a>. To remove the card and your saved city, choose <em>Turn Off Weather</em> in the same settings screen.</p>
   <h2>Switching Plex accounts or users</h2>
@@ -48,7 +49,7 @@ footer{margin-top:56px;padding-top:20px;border-top:1px solid var(--line);font-fa
   <p>See the <a href="privacy-policy.html">privacy policy</a>. In short: no LotsOfMedia server, no analytics, no tracking.</p>
 
   <footer>
-    <span>Plex is a trademark of Plex, Inc. LotsOfMedia is independently developed and has no affiliation with or endorsement from Plex, Inc. or the Jellyfin Project.</span>
+    <span>Plex is a trademark of Plex, Inc. Tailscale is a trademark of Tailscale Inc. LotsOfMedia is independently developed and has no affiliation with or endorsement from Plex, Inc., the Jellyfin Project or Tailscale Inc.</span>
   </footer>
 </div>
 </body></html>

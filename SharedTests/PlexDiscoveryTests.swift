@@ -1,8 +1,12 @@
 import XCTest
+#if os(tvOS)
 @testable import LotsOfMediaTV
+#else
+@testable import LotsOfMedia
+#endif
 
 /// The transport accepts every request, so even an unexpected host never reaches the network.
-final class TVPlexDiscoveryTests: XCTestCase {
+final class PlexDiscoveryTests: XCTestCase {
     private final class IdentityStub: URLProtocol, @unchecked Sendable {
         override class func canInit(with request: URLRequest) -> Bool { true }
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -56,15 +60,15 @@ final class TVPlexDiscoveryTests: XCTestCase {
     }
 
     @MainActor private final class Results {
-        var matches: [TVPlexDiscovery.Match] = []
+        var matches: [PlexDiscovery.Match] = []
     }
 
     @MainActor private func scan(_ connections: [PlexConnection],
-                                 lookup: @escaping @Sendable (String) async -> String? = { _ in nil }) async -> [TVPlexDiscovery.Match] {
+                                 lookup: @escaping @Sendable (String) async -> String? = { _ in nil }) async -> [PlexDiscovery.Match] {
         let session = stubSession()
         defer { session.invalidateAndCancel() }
         let results = Results()
-        await TVPlexDiscovery.scan(servers: [server(connections)], session: session, lookup: lookup) {
+        await PlexDiscovery.scan(servers: [server(connections)], session: session, lookup: lookup) {
             results.matches.append($0)
         }
         return results.matches
@@ -72,11 +76,11 @@ final class TVPlexDiscoveryTests: XCTestCase {
 
     func testOnlyAssignableTailscaleIPv4AddressesQualify() {
         for host in ["100.64.0.1", "100.80.0.2", "100.127.255.254"] {
-            XCTAssertTrue(TVPlexDiscovery.isDeviceIP(host), host)
+            XCTAssertTrue(PlexDiscovery.isDeviceIP(host), host)
         }
         for host in ["100.63.255.254", "100.128.0.1", "192.168.1.1", "100.80.0.2.invalid", "100.80.0.256",
                      "100.100.0.24", "100.100.100.100", "100.115.92.4", "100.115.93.244", "100.101.102.103"] {
-            XCTAssertFalse(TVPlexDiscovery.isDeviceIP(host), host)
+            XCTAssertFalse(PlexDiscovery.isDeviceIP(host), host)
         }
     }
 
@@ -130,14 +134,14 @@ final class TVPlexDiscoveryTests: XCTestCase {
         let lookup: @Sendable (String) async -> String? = { host in
             ["media", "media.example.ts.net"].contains(host) ? "100.80.0.2" : nil
         }
-        let short = try await TVPlexDiscovery.addressForEntry("media", lookup: lookup)
-        let custom = try await TVPlexDiscovery.addressForEntry("media.example.ts.net:32401", lookup: lookup)
-        let secure = try await TVPlexDiscovery.addressForEntry("https://media.example.ts.net:443", lookup: lookup)
+        let short = try await PlexDiscovery.addressForEntry("media", lookup: lookup)
+        let custom = try await PlexDiscovery.addressForEntry("media.example.ts.net:32401", lookup: lookup)
+        let secure = try await PlexDiscovery.addressForEntry("https://media.example.ts.net:443", lookup: lookup)
         XCTAssertEqual(short, "http://100.80.0.2:32400")
         XCTAssertEqual(custom, "http://100.80.0.2:32401")
         XCTAssertEqual(secure, "https://media.example.ts.net:443")
         do {
-            _ = try await TVPlexDiscovery.addressForEntry("missing.example.ts.net", lookup: lookup)
+            _ = try await PlexDiscovery.addressForEntry("missing.example.ts.net", lookup: lookup)
             XCTFail("No Tailscale address resolved")
         } catch PlexError.unsupported {}
     }
@@ -146,7 +150,7 @@ final class TVPlexDiscoveryTests: XCTestCase {
         let session = stubSession()
         defer { session.invalidateAndCancel() }
         do {
-            _ = try await TVPlexRoute.verify(address: "http://100.80.0.5:32400", explicitToken: nil,
+            _ = try await PlexRoute.verify(address: "http://100.80.0.5:32400", explicitToken: nil,
                                              accountToken: "account", servers: [server([]), server([], id: "different")],
                                              expectedID: "nas", session: session)
             XCTFail("The address now belongs to another Plex server")

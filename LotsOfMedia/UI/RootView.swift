@@ -376,7 +376,7 @@ struct SignInView: View {
             .frame(maxWidth: .infinity)
             }
             .background(Cinema.background)
-            .sheet(isPresented: $showManual) { ManualServerView() }
+            .sheet(isPresented: $showManual) { AddPlexServerView() }
             .sheet(isPresented: $showJellyfin) { JellyfinSignInView() }
         }
     }
@@ -446,59 +446,6 @@ struct SignInView: View {
     }
 }
 
-struct ManualServerView: View {
-    @Environment(AppState.self) private var app
-    @Environment(\.dismiss) private var dismiss
-    @State private var url = ""
-    @State private var token = ""
-    @State private var working = false
-    @State private var error: String?
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("http://192.168.1.10:32400", text: $url)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("X-Plex-Token (optional if signed in)", text: $token)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .privacySensitive()
-                } header: {
-                    Text("Server address")
-                }
-                if let error {
-                    Section { Text(error).foregroundStyle(.red) }
-                }
-            }
-            .pageTitle("Add Server")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    if working { ProgressView() } else {
-                        Button("Connect") { Task { await connect() } }.disabled(url.isEmpty)
-                    }
-                }
-            }
-        }
-    }
-
-    private func connect() async {
-        working = true
-        error = nil
-        defer { working = false }
-        do {
-            try await app.addManualServer(urlString: url, token: token.isEmpty ? nil : token)
-            dismiss()
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-}
-
 struct ServerPickerView: View {
     @Environment(AppState.self) private var app
     @Environment(\.dismiss) private var dismiss
@@ -518,8 +465,7 @@ struct ServerPickerView: View {
                             Image(systemName: "server.rack")
                             VStack(alignment: .leading) {
                                 Text(server.name).foregroundStyle(.primary)
-                                Text(server.kindLabel(local: server.id == app.selectedServerID && app.isOnline
-                                                      ? app.isLocalConnection : server.lastConnectionIsLocal))
+                                Text(subtitle(server))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
@@ -536,7 +482,7 @@ struct ServerPickerView: View {
                 if app.servers.isEmpty { Text("No servers found for this account.") }
             }
             Section {
-                Button { showManual = true } label: { Label("Add Plex Server Manually", systemImage: "plus") }
+                Button { showManual = true } label: { Label("Add Plex Server", systemImage: "plus") }
                 Button { showJellyfin = true } label: { Label("Add Jellyfin Server", systemImage: "plus.rectangle.on.rectangle") }
                 if app.isSignedIn {
                     Button { Task { await app.refreshServers() } } label: {
@@ -549,8 +495,14 @@ struct ServerPickerView: View {
             }
         }
         .pageTitle("Servers")
-        .sheet(isPresented: $showManual) { ManualServerView() }
+        .sheet(isPresented: $showManual) { AddPlexServerView() }
         .sheet(isPresented: $showJellyfin) { JellyfinSignInView() }
+    }
+
+    private func subtitle(_ server: PlexServer) -> String {
+        guard server.id == app.selectedServerID, app.isOnline else { return server.kindLabel(local: server.lastConnectionIsLocal) }
+        if PlexRoute.isTailscaleIP(app.api?.baseURL) { return server.kindName + " · Tailscale IP" }
+        return server.kindLabel(local: app.isLocalConnection)
     }
 }
 

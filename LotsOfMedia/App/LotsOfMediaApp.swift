@@ -58,7 +58,8 @@ struct LotsOfMediaApp: App {
         WindowGroup {
             Group {
                 #if DEBUG
-                if ProcessInfo.processInfo.arguments.contains("-designReview") { DesignReviewView() } else { RootView() }
+                if ProcessInfo.processInfo.arguments.contains("-designReview") { DesignReviewView() }
+                else if ProcessInfo.processInfo.arguments.contains("-serverPickerSample") { AddPlexServerView() } else { RootView() }
                 #else
                 RootView()
                 #endif
@@ -72,7 +73,8 @@ struct LotsOfMediaApp: App {
                 .modifier(ThemeTint())
                 .task {
                     #if DEBUG
-                    if ProcessInfo.processInfo.arguments.contains("-designReview") { return }
+                    if ProcessInfo.processInfo.arguments.contains("-designReview") ||
+                        ProcessInfo.processInfo.arguments.contains("-serverPickerSample") { return }
                     #endif
                     await app.bootstrap()
                 }

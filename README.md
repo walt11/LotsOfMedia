@@ -109,6 +109,10 @@ Apple's player plays everything iOS supports (with AirPlay, picture-in-picture a
 
 VLCKit is licensed under the LGPL 2.1. It's embedded unmodified as its own dynamic framework (`MobileVLCKit.framework`), and Settings → Acknowledgements shows its license and source link. Keep it dynamic and unmodified.
 
+## Tailscale
+
+Add Plex Server can find the account's Plex servers at their Tailscale addresses on iPhone, iPad and Apple TV ([`PlexDiscovery`](LotsOfMedia/Plex/PlexDiscovery.swift), [`PlexRoute`](LotsOfMedia/Plex/PlexRoute.swift)), with an optional read-only device list ([`TailscaleDirectory`](LotsOfMedia/Plex/TailscaleDirectory.swift)). No Tailscale code is bundled: it uses the system's DNS and Tailscale's public API, so there is no license to reproduce. Tailscale is a trademark of Tailscale Inc., which is not affiliated with and does not endorse LotsOfMedia.
+
 ## Build
 
 ```bash

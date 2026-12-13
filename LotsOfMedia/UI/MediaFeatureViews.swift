@@ -356,6 +356,14 @@ struct AcknowledgementsView: View {
                 .font(.subheadline)
                 .padding(.vertical, 4)
             }
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Tailscale").font(.headline)
+                    Text("LotsOfMedia includes no Tailscale software. It can look up your devices through the system’s DNS service and Tailscale’s public API. Tailscale is a trademark of Tailscale Inc., which is not affiliated with and does not endorse LotsOfMedia.")
+                }
+                .font(.subheadline)
+                .padding(.vertical, 4)
+            }
             Section("GNU Lesser General Public License 2.1") {
                 Text(lgpl).font(.caption2.monospaced()).textSelection(.enabled)
             }

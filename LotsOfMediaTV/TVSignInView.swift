@@ -241,8 +241,8 @@ struct TVAddPlexServerView: View {
     @State private var message: String?
     @State private var signingIn = false
     @State private var showingDirectory = false
-    @State private var devices: [TVTailscaleDirectory.Device]?
-    @State private var matches: [TVPlexDiscovery.Match] = []
+    @State private var devices: [TailscaleDirectory.Device]?
+    @State private var matches: [PlexDiscovery.Match] = []
     @State private var scanID = 0
     @State private var scanning = false
     @State private var loading: Task<Void, Never>?
@@ -411,7 +411,7 @@ struct TVAddPlexServerView: View {
         }
         guard !Task.isCancelled, ticket == scanID else { return }
         matches = []
-        await TVPlexDiscovery.scan(servers: session.servers) { match in
+        await PlexDiscovery.scan(servers: session.servers) { match in
             guard !Task.isCancelled, ticket == scanID else { return }
             matches.append(match)
         }
@@ -424,7 +424,7 @@ struct TVAddPlexServerView: View {
         loading = Task { @MainActor in
             defer { loading = nil }
             do {
-                let route = try await TVPlexDiscovery.addressForEntry(value)
+                let route = try await PlexDiscovery.addressForEntry(value)
                 try Task.checkCancellation()
                 try await session.addPlexServer(address: route, serverToken: token, expectedID: expectedID)
                 dismiss()
@@ -444,7 +444,7 @@ struct TVAddPlexServerView: View {
 }
 
 private struct TVTailscaleDirectoryView: View {
-    let didLoad: ([TVTailscaleDirectory.Device]) -> Void
+    let didLoad: ([TailscaleDirectory.Device]) -> Void
     @State private var clientID = ""
     @State private var secret = ""
     @State private var request: Task<Void, Never>?
@@ -483,7 +483,7 @@ private struct TVTailscaleDirectoryView: View {
                 request = Task { @MainActor in
                     defer { request = nil; secret = "" }
                     do {
-                        let devices = try await TVTailscaleDirectory.devices(clientID: clientID, secret: secret)
+                        let devices = try await TailscaleDirectory.devices(clientID: clientID, secret: secret)
                         try Task.checkCancellation()
                         if devices.isEmpty { message = "No authorized devices with Tailscale IPv4 addresses were found." }
                         else { didLoad(devices) }

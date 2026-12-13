@@ -1,7 +1,7 @@
 import Foundation
 
 /// Optional, one-shot directory lookup. Neither credential nor bearer token is persisted.
-enum TVTailscaleDirectory {
+enum TailscaleDirectory {
     struct Device: Identifiable, Equatable, Sendable {
         let name: String
         let address: String
@@ -105,7 +105,7 @@ enum TVTailscaleDirectory {
         var result: [Device] = []
         for item in directory.devices {
             try Task.checkCancellation()
-            guard item.authorized != false, let address = item.addresses?.first(where: TVPlexDiscovery.isDeviceIP),
+            guard item.authorized != false, let address = item.addresses?.first(where: PlexDiscovery.isDeviceIP),
                   seen.insert(address).inserted else { continue }
             result.append(Device(name: item.displayName ?? address, address: address))
         }

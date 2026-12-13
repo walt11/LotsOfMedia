@@ -132,21 +132,4 @@ enum ConnectionResolver {
             return false
         }
     }
-
-    /// Validates a manually-entered server URL and returns its identity.
-    static func identify(uri: String, token: String?) async throws -> PlexContainer {
-        guard let url = URL(string: uri)?.appendingPathComponent("identity") else { throw PlexError.invalidResponse }
-        var req = URLRequest(url: url, timeoutInterval: 10)
-        PlexClient.headers(token: token).forEach { req.setValue($1, forHTTPHeaderField: $0) }
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw PlexError.invalidResponse }
-        guard http.statusCode == 200 else { throw PlexError.http(http.statusCode, nil) }
-        let identity = try JSONDecoder().decode(PlexResponse.self, from: data).MediaContainer
-        // /identity is unauthenticated; confirm the token actually grants library access.
-        var libReq = URLRequest(url: URL(string: uri)!.appendingPathComponent("library/sections"), timeoutInterval: 10)
-        PlexClient.headers(token: token).forEach { libReq.setValue($1, forHTTPHeaderField: $0) }
-        let (_, libResp) = try await URLSession.shared.data(for: libReq)
-        if let code = (libResp as? HTTPURLResponse)?.statusCode, code != 200 { throw PlexError.http(code, nil) }
-        return identity
-    }
 }

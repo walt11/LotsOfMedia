@@ -232,43 +232,43 @@ final class AppState {
         if selectedServer != nil, !switchingPlexAccount { Task { await connect() } }
     }
 
-    func refreshServers() async {
-        guard let token = accountToken else { return }
+    /// False when plex.tv couldn't be asked; the saved list stays.
+    @discardableResult
+    func refreshServers() async -> Bool {
+        guard let token = accountToken else { return false }
         let generation = sessionGeneration
         isRefreshingServers = true
         defer { isRefreshingServers = false }
         do {
             let discovered = try await PlexAccount.servers(token: token)
-            guard generation == sessionGeneration, token == accountToken else { return }
+            guard generation == sessionGeneration, token == accountToken else { return false }
             ServerDirectory.shared.setDiscovered(discovered)
             servers = ServerDirectory.shared.servers
+            return true
         } catch {
-            guard generation == sessionGeneration else { return }
+            guard generation == sessionGeneration else { return false }
             servers = ServerDirectory.shared.servers  // only this session’s cached list
+            return false
         }
     }
 
-    func addManualServer(urlString: String, token: String?) async throws {
+    /// Verify the server at an address the user entered or chose, save it and connect. An address in
+    /// Tailscale's shared range must identify itself before it receives any token.
+    func addPlexServer(address: String, token: String?, expectedID: String? = nil) async throws {
         let generation = sessionGeneration
-        var trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.contains("://") { trimmed = "http://" + trimmed }
-        while trimmed.hasSuffix("/") { trimmed.removeLast() }
-        let tok = (token?.isEmpty ?? true) ? accountToken : token
-        let identity = try await ConnectionResolver.identify(uri: trimmed, token: tok)
+        let entry = try await PlexDiscovery.addressForEntry(PlexRoute.keepingWebPort(address))
+        let route = try await PlexRoute.verify(address: entry, explicitToken: token, accountToken: accountToken,
+                                               servers: servers, expectedID: expectedID)
+        try Task.checkCancellation()
         guard generation == sessionGeneration else { throw CancellationError() }
-        let id = identity.machineIdentifier ?? trimmed
-        var server = PlexServer(name: identity.friendlyName ?? URL(string: trimmed)?.host ?? "Plex Server", clientIdentifier: id,
-                                accessToken: tok, owned: true, connections: [PlexConnection(uri: trimmed, local: true, relay: false)],
-                                isManual: true)
-        if let existing = ServerDirectory.shared.server(id: id) {
-            server.name = existing.name
-            server.connections = [PlexConnection(uri: trimmed, local: true, relay: false)] + existing.connections.filter { $0.uri != trimmed }
-            server.accessToken = tok ?? existing.accessToken
-        }
+        let server = route.server
+        // An attempt already under way would use the server's previous addresses.
+        connectTask?.cancel()
+        connectTask = nil
         ServerDirectory.shared.upsert(server)
-        ServerDirectory.shared.setEndpoint(trimmed, for: id)
+        ServerDirectory.shared.setEndpoint(route.api.baseURL.absoluteString, for: server.id)
         servers = ServerDirectory.shared.servers
-        select(serverID: id)
+        select(serverID: server.id)
         await connect()
     }
 

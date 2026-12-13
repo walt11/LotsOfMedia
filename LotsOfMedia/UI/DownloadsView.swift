@@ -1194,7 +1194,7 @@ struct SettingsView: View {
                 LabeledContent("Connection") {
                     switch app.status {
                     case .connected:
-                        Text(app.isLocalConnection ? "Local" : "Remote").foregroundStyle(.green)
+                        Text(PlexRoute.isTailscaleIP(app.api?.baseURL) ? "Tailscale IP" : app.isLocalConnection ? "Local" : "Remote").foregroundStyle(.green)
                     case .connecting:
                         ProgressView()
                     case .failed:
@@ -1271,7 +1271,7 @@ struct SettingsView: View {
                 VStack(spacing: 6) {
                     Text("LotsOfMedia \(PlexClient.version) · Client ID \(PlexClient.identifier.prefix(8))")
                     Text("© 2026 John Walter. All rights reserved.")
-                    Text("Plex is a trademark of Plex, Inc. LotsOfMedia is independently developed and has no affiliation with or endorsement from Plex, Inc. or the Jellyfin Project.")
+                    Text("Plex is a trademark of Plex, Inc. Tailscale is a trademark of Tailscale Inc. LotsOfMedia is independently developed and has no affiliation with or endorsement from Plex, Inc., the Jellyfin Project or Tailscale Inc.")
                         .font(.caption2)
                 }
                 .frame(maxWidth: .infinity)

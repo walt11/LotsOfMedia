@@ -111,7 +111,7 @@ struct TVSettingsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("LotsOfMedia \(PlexClient.version)")
                 Text("© 2026 John Walter. All rights reserved.")
-                Text("Plex is a trademark of Plex, Inc. LotsOfMedia is independently developed and has no affiliation with or endorsement from Plex, Inc. or the Jellyfin Project.")
+                Text("Plex is a trademark of Plex, Inc. Tailscale is a trademark of Tailscale Inc. LotsOfMedia is independently developed and has no affiliation with or endorsement from Plex, Inc., the Jellyfin Project or Tailscale Inc.")
             }
             .font(.caption2).foregroundStyle(.tertiary)
         }
@@ -132,7 +132,7 @@ struct TVSettingsView: View {
     private func serverSubtitle(_ server: PlexServer, selected: Bool) -> String {
         guard selected else { return server.kindLabel(local: server.lastConnectionIsLocal) }
         switch session.status {
-        case .connected where TVPlexRoute.isTailscaleIP(session.api?.baseURL): return server.kindName + " · Tailscale IP"
+        case .connected where PlexRoute.isTailscaleIP(session.api?.baseURL): return server.kindName + " · Tailscale IP"
         case .connected: return server.kindLabel(local: session.isLocalConnection)
         case .connecting: return server.kindName + " · Connecting…"
         case .failed: return server.kindName + " · Unavailable"
@@ -142,7 +142,7 @@ struct TVSettingsView: View {
 
     private var statusText: String {
         switch session.status {
-        case .connected where TVPlexRoute.isTailscaleIP(session.api?.baseURL): "Connected · Tailscale IP"
+        case .connected where PlexRoute.isTailscaleIP(session.api?.baseURL): "Connected · Tailscale IP"
         case .connected: session.isLocalConnection ? "Connected · Local network" : "Connected · Remote"
         case .connecting: "Connecting…"
         case .failed: "Unavailable"
@@ -300,7 +300,7 @@ struct TVSettingsView: View {
                 TVSettingsRow(icon: "questionmark.circle", tint: .gray, title: "Support")
             }
             NavigationLink { TVAcknowledgementsView() } label: {
-                TVSettingsRow(icon: "doc.text.fill", tint: .gray, title: "Acknowledgements", subtitle: "VLCKit license") {
+                TVSettingsRow(icon: "doc.text.fill", tint: .gray, title: "Acknowledgements", subtitle: "VLCKit license and trademarks") {
                     Image(systemName: "chevron.right").font(.callout.weight(.semibold))
                 }
             }
@@ -500,6 +500,12 @@ struct TVAcknowledgementsView: View {
                     Text("The built-in video player uses VLCKit by VideoLAN and the VLC authors, licensed under the GNU Lesser General Public License, version 2.1.")
                     Text("VLCKit is included unmodified as a separate dynamic framework (TVVLCKit.framework), which can be replaced with your own build. Its complete source code is available at code.videolan.org/videolan/VLCKit")
                 }
+                .focusable()
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Tailscale").font(.headline)
+                    Text("LotsOfMedia includes no Tailscale software. It can look up your devices through the system’s DNS service and Tailscale’s public API. Tailscale is a trademark of Tailscale Inc., which is not affiliated with and does not endorse LotsOfMedia.")
+                }
+                .padding(.top, 20)
                 .focusable()
                 Text("GNU Lesser General Public License 2.1").font(.headline).padding(.top, 20)
                 ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, p in

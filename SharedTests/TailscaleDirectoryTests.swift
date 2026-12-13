@@ -1,7 +1,11 @@
 import XCTest
+#if os(tvOS)
 @testable import LotsOfMediaTV
+#else
+@testable import LotsOfMedia
+#endif
 
-final class TVTailscaleDirectoryTests: XCTestCase {
+final class TailscaleDirectoryTests: XCTestCase {
     private final class Stub: URLProtocol, @unchecked Sendable {
         override class func canInit(with request: URLRequest) -> Bool { true }
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -63,12 +67,12 @@ final class TVTailscaleDirectoryTests: XCTestCase {
         override func stopLoading() {}
     }
 
-    private static func lookup(_ id: String, key: String = "tskey-client-" + "fixture") async throws -> [TVTailscaleDirectory.Device] {
+    private static func lookup(_ id: String, key: String = "tskey-client-" + "fixture") async throws -> [TailscaleDirectory.Device] {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [Stub.self]
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
-        return try await TVTailscaleDirectory.devices(clientID: id, secret: key, session: session)
+        return try await TailscaleDirectory.devices(clientID: id, secret: key, session: session)
     }
 
     func testRequestsReadOnlyScopeAndListsOnlyUsableAddresses() async throws {
@@ -81,11 +85,11 @@ final class TVTailscaleDirectoryTests: XCTestCase {
     func testRefusesOtherKeysUnexpectedScopesAndMalformedReplies() async throws {
         for key in ["tskey-api-", "tskey-auth-", "tskey-client-&scope=all"] {
             do { _ = try await Self.lookup("valid", key: key + "fixture"); XCTFail("Expected key validation") }
-            catch TVTailscaleDirectory.Failure.credentials {}
+            catch TailscaleDirectory.Failure.credentials {}
         }
         for id in ["overbroad", "denied", "malformed"] {
             do { _ = try await Self.lookup(id); XCTFail("Unexpected success") }
-            catch let failure as TVTailscaleDirectory.Failure {
+            catch let failure as TailscaleDirectory.Failure {
                 XCTAssertFalse(failure.localizedDescription.contains("fixture"))
                 XCTAssertFalse(failure.localizedDescription.contains("private response"))
             }

@@ -3,7 +3,7 @@ import Darwin
 
 /// Collect only addresses associated with a Plex server. Tailscale does not
 /// carry Plex's LAN discovery broadcasts. Never enumerate the shared subnet.
-enum TVPlexDiscovery {
+enum PlexDiscovery {
     struct Match: Identifiable, Hashable, Sendable {
         let name: String
         let url: URL
@@ -51,7 +51,7 @@ enum TVPlexDiscovery {
             let host = base?.host?.lowercased() ?? ""
             if isDeviceIP(host) {
                 // Keep an explicitly saved scheme, port and reverse-proxy prefix.
-                if let url = try? TVPlexRoute.baseURL(connection.uri), !urls.contains(url) { urls.append(url) }
+                if let url = try? PlexRoute.baseURL(connection.uri), !urls.contains(url) { urls.append(url) }
             } else if let ip = numericHost(host) ?? connection.address.flatMap(numericHost) {
                 include(ip, port: port)
             } else if host.hasSuffix(".ts.net") && base?.scheme == "http" {
@@ -92,7 +92,7 @@ enum TVPlexDiscovery {
                                                  cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
                         request.setValue("application/json", forHTTPHeaderField: "Accept")
                         request.httpShouldHandleCookies = false
-                        guard let (data, response) = try? await session.data(for: request, delegate: TVPlexRoute.DirectOnly()),
+                        guard let (data, response) = try? await session.data(for: request, delegate: PlexRoute.DirectOnly()),
                               (response as? HTTPURLResponse)?.statusCode == 200,
                               let identity = try? JSONDecoder().decode(PlexResponse.self, from: data).MediaContainer,
                               !server.id.isEmpty, identity.machineIdentifier == server.id else { continue }
@@ -114,7 +114,7 @@ enum TVPlexDiscovery {
     /// hostnames intact for certificate verification.
     static func addressForEntry(_ raw: String,
                                 lookup: @escaping @Sendable (String) async -> String? = { await resolve($0) }) async throws -> String {
-        let url = try TVPlexRoute.baseURL(raw)
+        let url = try PlexRoute.baseURL(raw)
         guard url.scheme == "http", let host = url.host?.lowercased(),
               (host.hasSuffix(".ts.net") || (!host.contains(".") && !host.contains(":") && host != "localhost")),
               var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url.absoluteString }

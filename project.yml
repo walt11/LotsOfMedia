@@ -136,6 +136,7 @@ targets:
     platform: iOS
     sources:
       - LotsOfMediaTests
+      - SharedTests
     dependencies:
       - target: LotsOfMedia
     settings:
@@ -151,6 +152,7 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - LotsOfMediaTVTests
+      - SharedTests
     dependencies:
       - target: LotsOfMediaTV
     settings:
