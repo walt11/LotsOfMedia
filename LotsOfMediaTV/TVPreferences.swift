@@ -24,7 +24,8 @@ enum TVVideoQuality {
 /// iPhone), and applied to the next video.
 enum TVLanguagePreference {
     @MainActor static func scope(session: TVSession) -> String {
-        "\(session.currentHomeUser?.uuid ?? session.user?.uuid ?? "local")|\(session.selectedServerID ?? "none")"
+        if session.selectedServer?.isJellyfin == true { return session.profileScope }
+        return "\(session.currentHomeUser?.uuid ?? session.user?.uuid ?? "local")|\(session.selectedServer?.id ?? "none")"
     }
     static func audio(scope: String) -> String? { UserDefaults.standard.string(forKey: "tv.lang.audio." + scope) }
     /// ISO 639-2 code, "off", or nil when there's no preference yet.
@@ -47,7 +48,7 @@ enum TVLanguagePreference {
     }
 
     /// The player's current audio and subtitle choice, as Plex language codes (subtitle nil = off).
-    static func selection(in item: AVPlayerItem) async -> (audio: String?, subtitle: String?)? {
+    @MainActor static func selection(in item: AVPlayerItem) async -> (audio: String?, subtitle: String?)? {
         let asset = item.asset
         guard let audible = try? await asset.loadMediaSelectionGroup(for: .audible) else { return nil }
         let legible = try? await asset.loadMediaSelectionGroup(for: .legible)
@@ -59,18 +60,29 @@ enum TVLanguagePreference {
 
     /// Picks the remembered languages among the file's own tracks (direct play: Apple's player
     /// otherwise starts on the file's default track).
-    static func apply(scope: String, to item: AVPlayerItem) async {
+    @MainActor static func apply(scope: String, to item: AVPlayerItem, part: PlexPart?, explicit: LanguagePreference.Change) async {
         let asset = item.asset
-        if let audio = audio(scope: scope), let group = try? await asset.loadMediaSelectionGroup(for: .audible),
-           code(for: item.currentMediaSelection.selectedMediaOption(in: group)) != audio,
-           let match = group.options.first(where: { code(for: $0) == audio }) {
-            item.select(match, in: group)
+        if let group = try? await asset.loadMediaSelectionGroup(for: .audible) {
+            if let id = explicit.audioStreamID,
+               let i = part?.audioStreams.firstIndex(where: { $0.id == id }), group.options.indices.contains(i) {
+                item.select(group.options[i], in: group)
+            } else if let audio = audio(scope: scope),
+                      code(for: item.currentMediaSelection.selectedMediaOption(in: group)) != audio,
+                      let match = group.options.first(where: { code(for: $0) == audio }) {
+                item.select(match, in: group)
+            }
         }
-        guard let subtitle = subtitle(scope: scope), let group = try? await asset.loadMediaSelectionGroup(for: .legible) else { return }
-        if subtitle == "off" {
-            if group.allowsEmptySelection { item.select(nil, in: group) }
-        } else if let match = group.options.first(where: { code(for: $0) == subtitle && !$0.hasMediaCharacteristic(.containsOnlyForcedSubtitles) }) {
-            item.select(match, in: group)
+        guard let group = try? await asset.loadMediaSelectionGroup(for: .legible) else { return }
+        if let id = explicit.subtitleStreamID {
+            if id == 0, group.allowsEmptySelection { item.select(nil, in: group) }
+            else if let i = part?.subtitleStreams.filter({ $0.key == nil }).firstIndex(where: { $0.id == id }),
+                    group.options.indices.contains(i) { item.select(group.options[i], in: group) }
+        } else if let subtitle = subtitle(scope: scope) {
+            if subtitle == "off" {
+                if group.allowsEmptySelection { item.select(nil, in: group) }
+            } else if let match = group.options.first(where: { code(for: $0) == subtitle && !$0.hasMediaCharacteristic(.containsOnlyForcedSubtitles) }) {
+                item.select(match, in: group)
+            }
         }
     }
 }

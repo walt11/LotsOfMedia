@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import LotsOfMedia
 
@@ -61,6 +62,73 @@ final class BuiltInPlayerTests: XCTestCase {
         let mp4 = item(container: "mp4")
         XCTAssertTrue(PlaybackDecider.canPlayNatively(media: mp4.primaryMedia!, kind: .movie))
         XCTAssertNil(PlaybackDecider.builtInPlayerNote(media: mp4.primaryMedia!, kind: .movie))
+    }
+
+    @MainActor func testReleasingTheVideoScreenReleasesItsPlayer() throws {
+        // Exercise the real presenter wiring without starting a stream in the test host.
+        final class PresentationHost: UIViewController {
+            var videoScreen: UIViewController?
+            override func present(_ viewControllerToPresent: UIViewController, animated flag: Bool,
+                                  completion: (() -> Void)? = nil) {
+                videoScreen = viewControllerToPresent
+            }
+        }
+        let host = PresentationHost()
+        let request = VideoPlayRequest(item: item(container: "mp4"), serverID: "lifecycle-test",
+                                       startMs: 0, localURL: nil, downloadID: nil)
+        weak var reference: VideoPlaybackController?
+        try autoreleasepool {
+            let player = try XCTUnwrap(VideoPresenter.present(request, app: AppState(), from: host) as? VideoPlaybackController)
+            reference = player
+            XCTAssertTrue((host.videoScreen as? PlexPlayerViewController)?.playback === player)
+            host.videoScreen = nil
+        }
+        XCTAssertNil(reference, "The queue handoff should release its player with the screen")
+    }
+
+    @MainActor func testDownloadedEpisodesUseTheSourceServersSeasonWhenAnotherLibraryIsSelected() async throws {
+        let app = AppState(), source = UUID().uuidString, other = UUID().uuidString
+        let savedSelection = app.selectedServerID, wasOffline = LibraryCache.isOffline
+        let season = UUID().uuidString
+        let key = LibraryCache.key(serverID: source, token: nil, path: "/library/metadata/\(season)/children", query: [])
+        let fixture = LibraryCache.directory.appendingPathComponent(key)
+        let episode = try JSONDecoder().decode(PlexMetadata.self, from: Data(
+            #"{"type":"episode","ratingKey":"1","title":"Pilot","index":1,"parentRatingKey":"\#(season)"}"#.utf8))
+        let body = Data(#"{"MediaContainer":{"Metadata":[{"type":"episode","ratingKey":"2","title":"Source Server Episode","index":2}]}}"#.utf8)
+        try body.write(to: fixture)
+        ServerDirectory.shared.upsert(PlexServer(name: "Episode source", clientIdentifier: source, accessToken: nil, owned: true,
+                                                connections: [.init(uri: "http://127.0.0.1:1", local: true, relay: false)], isManual: true))
+        defer {
+            try? FileManager.default.removeItem(at: fixture)
+            ServerDirectory.shared.remove(id: source)
+            app.select(serverID: savedSelection)
+            LibraryCache.isOffline = wasOffline
+        }
+        app.select(serverID: other)
+        LibraryCache.isOffline = true
+        let later = await app.laterEpisodes(after: episode, serverID: source)
+        XCTAssertEqual(later.map(\.title), ["Source Server Episode"])
+    }
+
+    @MainActor func testVLCQueueOffersMultipartItemAndRemainingItemsToNativePlayer() async {
+        func request(_ parts: Int) -> VideoPlayRequest {
+            VideoPlayRequest(item: item(container: "mkv", parts: parts), serverID: "queue-test",
+                             startMs: 0, localURL: nil, downloadID: nil)
+        }
+        let first = request(1), next = request(2), last = request(1)
+        let playback = BuiltInPlaybackController(request: first, upNext: [next, last])
+        var handedOff: [UUID] = []
+        playback.handOffIfNeeded = { candidate, rest in
+            guard !BuiltInPlayer.handles(candidate, quality: .original) else { return false }
+            handedOff = [candidate.id] + rest.map(\.id)
+            return true
+        }
+        playback.onFinished = { XCTFail("Duplicate end events must not dismiss a second time during handoff") }
+        await playback.finishItem(first.id)
+        await playback.finishItem(first.id)
+        XCTAssertEqual(handedOff, [next.id, last.id])
+        XCTAssertEqual(playback.request.id, first.id, "VLC must not open the first part of the next title")
+        XCTAssertTrue(playback.upNext.isEmpty)
     }
 
     @MainActor func testStreamingRouting() {

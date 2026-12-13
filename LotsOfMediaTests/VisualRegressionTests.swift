@@ -95,6 +95,22 @@ final class VisualRegressionTests: XCTestCase {
         }
     }
 
+    /// Regular-width layouts have a sidebar with its own labels. Only the active detail
+    /// can contribute a title to the navigation bar, even after a tab switch.
+    private func assertDetail(_ heading: String, in seen: [Seen], regular: Bool? = nil,
+                              file: StaticString = #filePath, line: UInt = #line) {
+        guard regular ?? (window.traitCollection.horizontalSizeClass == .regular) else {
+            return assertHeading(heading, in: seen, file: file, line: line)
+        }
+        let title = ["Listen", "Watch"].contains(heading) ? "Home" : heading
+        let row = seen.filter { $0.frame.minY < 100 && $0.frame.minX >= 120 }
+        let titles = row.filter { $0.text == title }
+        XCTAssertEqual(titles.count, 1, "Expected one \(title) detail title. Saw \(row.map(\.text))", file: file, line: line)
+        if title != "Home" {
+            XCTAssertFalse(row.contains { $0.text == "Home" || $0.text.hasPrefix("Home ") }, "Inactive Home leaked into the toolbar", file: file, line: line)
+        }
+    }
+
     /// No recognized text runs past the window's edges.
     private func assertNothingClipped(_ seen: [Seen], file: StaticString = #filePath, line: UInt = #line) {
         let bounds = window.bounds.insetBy(dx: -2, dy: -2)
@@ -117,11 +133,15 @@ final class VisualRegressionTests: XCTestCase {
             for (tab, heading) in [(AppState.Tab.home, mode.title), (.library, "Library"), (.search, "Search"), (.downloads, "Downloads")] {
                 app.selectedTab = tab
                 let seen = try await render(environment(MainTabView(), app: app), name: "\(mode.title)-\(tab)")
-                assertHeading(heading, in: seen)
+                assertDetail(heading, in: seen)
                 assertNothingClipped(seen)
                 // The Listen/Watch switch lives in Home's title only; other tabs stay uncluttered.
                 let other = mode == .music ? "Watch" : "Listen"
-                XCTAssertFalse(seen.contains { $0.text == other }, "No permanent mode switch on \(mode)-\(tab)")
+                if window.traitCollection.horizontalSizeClass == .regular {
+                    XCTAssertEqual(seen.filter { $0.text == other }.count, 1, "Only one sidebar mode picker")
+                } else {
+                    XCTAssertFalse(seen.contains { $0.text == other }, "No permanent mode switch on \(mode)-\(tab)")
+                }
                 for bar in navigationBars() {
                     XCTAssertLessThanOrEqual(bar.bounds.height, tab == .search ? 120 : 64, "No extra large-title row on \(mode)-\(tab)")
                 }
@@ -173,7 +193,7 @@ final class VisualRegressionTests: XCTestCase {
             let seen = try await render(environment(MainTabView(), app: app), name: "AX-text-\(tab)") { host in
                 host.traitOverrides.preferredContentSizeCategory = .accessibilityExtraLarge
             }
-            assertHeading(tab == .library ? "Library" : "Downloads", in: seen)
+            assertDetail(tab == .library ? "Library" : "Downloads", in: seen)
             assertNothingClipped(seen)
         }
     }
@@ -252,7 +272,7 @@ final class VisualRegressionTests: XCTestCase {
         let seen = try await render(environment(MainTabView(), app: app), name: "AX-text-mini-player") { host in
             host.traitOverrides.preferredContentSizeCategory = .accessibilityExtraLarge
         }
-        assertHeading("Library", in: seen)
+        assertDetail("Library", in: seen)
         assertNothingClipped(seen)
     }
 
@@ -268,7 +288,8 @@ final class VisualRegressionTests: XCTestCase {
                 host.traitOverrides.verticalSizeClass = .compact
             }
             // Landscape adds safe-area insets on the sides, so the margin is wider.
-            assertHeading(heading, in: seen, leftMargin: 120)
+            if window.traitCollection.horizontalSizeClass == .regular { assertDetail(heading, in: seen) }
+            else { assertHeading(heading, in: seen, leftMargin: 120) }
             assertNothingClipped(seen)
         }
     }
@@ -292,7 +313,7 @@ final class VisualRegressionTests: XCTestCase {
         for (tab, heading) in [(AppState.Tab.library, "Library"), (.downloads, "Downloads")] {
             app.selectedTab = tab
             let seen = try await render(environment(MainTabView(), app: app), name: "Theme-\(tab)")
-            assertHeading(heading, in: seen)
+            assertDetail(heading, in: seen)
             assertNothingClipped(seen)
             // The page background (just under the status bar) is the app's ground.
             let got = try pixel(at: CGPoint(x: window.bounds.midX, y: 4))
@@ -337,9 +358,9 @@ final class VisualRegressionTests: XCTestCase {
         }
         // Sidebar lists the sections; the detail shows the selected page.
         for label in ["Home", "Library", "Search", "Downloads"] {
-            XCTAssertTrue(seen.contains { $0.text == label }, "Sidebar should list \(label)")
+            XCTAssertTrue(seen.contains { $0.text.contains(label) && $0.frame.minX < 175 }, "Sidebar should list \(label)")
         }
-        assertHeading("Library", in: seen, leftMargin: nil)
+        assertDetail("Library", in: seen, regular: true)
         assertNothingClipped(seen)
     }
 

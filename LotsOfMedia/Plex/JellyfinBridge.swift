@@ -100,9 +100,9 @@ struct JellyfinBridge: Sendable {
 
     private func items(_ path: String, _ query: [URLQueryItem] = []) async throws -> (items: [JSON], total: Int?) {
         let result = try await call(path, query)
-        if let list = result as? [JSON] { return (list, list.count) }
-        let obj = result as? JSON ?? [:]
-        return (obj["Items"] as? [JSON] ?? [], obj["TotalRecordCount"] as? Int)
+        if let list = result as? [JSON] { return (list, path.hasPrefix("/Playlists/") ? nil : list.count) }
+        guard let obj = result as? JSON, let list = obj["Items"] as? [JSON] else { throw PlexError.invalidResponse }
+        return (list, obj["TotalRecordCount"] as? Int)
     }
 
     // MARK: Routing
@@ -219,11 +219,6 @@ struct JellyfinBridge: Sendable {
             try await call("/Items/\(id)/RemoteSearch/Subtitles/\(key)", method: "POST", timeout: 30)
             return container([:])
 
-        } else if method == "GET", let c = match(seg, "library/streams/*") {
-            let file = c[0]
-            let id = Int(file.split(separator: ".").first ?? "") ?? 0
-            guard let key = Self.subtitleKey(for: id) else { throw PlexError.http(404, nil) }
-            return try await raw(key)
         } else if method == "PUT", let c = match(seg, "library/parts/*") {
             let partID = c[0]
             Self.setStreamSelection(partID: Int(partID) ?? 0, audio: q["audioStreamID"].flatMap(Int.init),
@@ -258,7 +253,7 @@ struct JellyfinBridge: Sendable {
             try await call("/Items/\(id)", method: "DELETE")
             return container([:])
         } else if method == "PUT", match(seg, "playlists/*") != nil {
-            return container([:])
+            throw PlexError.unsupported("Change the playlist name in Jellyfin.")
         } else if method == "GET", let c = match(seg, "playlists/*/items") {
             let id = c[0]
             let (list, total) = try await items("/Playlists/\(id)/Items", [.init(name: "userId", value: userID),
@@ -300,7 +295,7 @@ struct JellyfinBridge: Sendable {
             guard let id = q["key"] else { throw PlexError.invalidResponse }
             let rating = Double(q["rating"] ?? "") ?? -1
             let likes: [URLQueryItem] = rating < 0 ? [] : [.init(name: "likes", value: rating >= 6 ? "true" : "false")]
-            try await compat { modern in
+            _ = try await compat { modern in
                 modern ? try await call("/UserItems/\(id)/Rating", likes + [.init(name: "userId", value: userID)], method: rating < 0 ? "DELETE" : "POST")
                     : try await call("/Users/\(userID)/Items/\(id)/Rating", likes, method: rating < 0 ? "DELETE" : "POST")
             }
@@ -404,6 +399,9 @@ struct JellyfinBridge: Sendable {
         let lib = await library(sectionID)
         let types = Self.itemTypes(plexType: q["type"], collectionType: lib?.collectionType)
         var query = common(q) + paging(q) + Self.sort(q["sort"])
+        if let term = q["title"]?.trimmingCharacters(in: .whitespacesAndNewlines), !term.isEmpty {
+            query.append(.init(name: "SearchTerm", value: term))
+        }
         if let genre = q["genre"] { query.append(.init(name: "GenreIds", value: genre)) }
         // A cast or crew member's titles (their page).
         if let person = q["actor"] ?? q["director"] ?? q["writer"] { query.append(.init(name: "PersonIds", value: person)) }
@@ -640,7 +638,7 @@ struct JellyfinBridge: Sendable {
     }
 
     private func setPlayed(_ id: String, played: Bool) async throws {
-        try await compat { modern in
+        _ = try await compat { modern in
             modern ? try await call("/UserPlayedItems/\(id)", [.init(name: "userId", value: userID)], method: played ? "POST" : "DELETE")
                 : try await call("/Users/\(userID)/PlayedItems/\(id)", method: played ? "POST" : "DELETE")
         }
@@ -655,30 +653,52 @@ struct JellyfinBridge: Sendable {
 
     // MARK: Playback reports
 
-    private static let reportLock = NSLock()
-    nonisolated(unsafe) private static var startedSessions: Set<String> = []
-    /// Sessions already reported stopped: a late "playing" or "paused" report (the player settling
-    /// after the end) mustn't open a new session on the server.
-    nonisolated(unsafe) private static var stoppedSessions: Set<String> = []
+    /// Serialize reports for a single playback session. A failed start must be
+    /// retried, and an in-flight progress update must finish before the final stop.
+    private actor Reports {
+        struct Pending {
+            let id: UUID
+            let task: Task<Void, Error>
+        }
+        private var pending: [String: Pending] = [:]
+        private var started: Set<String> = []
+        private var stopped: [String] = []
+
+        func send(key: String, stop: Bool, operation: @escaping @Sendable (Bool) async throws -> Void) async throws {
+            let previous = pending[key]?.task
+            let id = UUID()
+            let task = Task {
+                _ = await previous?.result
+                if stopped.contains(key) { return }
+                if stop {
+                    started.remove(key)
+                    stopped.append(key)
+                    if stopped.count > 256 { stopped.removeFirst() }
+                }
+                try await operation(!started.contains(key))
+                if !stop { started.insert(key) }
+            }
+            pending[key] = Pending(id: id, task: task)
+            defer { if pending[key]?.id == id { pending[key] = nil } }
+            try await task.value
+        }
+    }
+    private static let reports = Reports()
 
     private func reportTimeline(_ q: Query, sessionID: String) async throws {
         guard let id = q["ratingKey"] else { throw PlexError.invalidResponse }
         let ms = Int(q["time"] ?? "") ?? 0
         let state = q["state"] ?? "playing"
-        if state == "stopped" {
-            Self.reportLock.withLock {
-                _ = Self.startedSessions.remove(sessionID)
-                if Self.stoppedSessions.count > 200 { Self.stoppedSessions.removeAll() }
-                Self.stoppedSessions.insert(sessionID)
+        let method = q["playMethod"] == "Transcode" ? "Transcode" : "DirectPlay"
+        try await Self.reports.send(key: "\(serverID)|\(userID)|\(sessionID)", stop: state == "stopped") { first in
+            if state == "stopped" {
+                try await reportStopped(itemID: id, positionMs: ms, sessionID: sessionID)
+                return
             }
-            try await reportStopped(itemID: id, positionMs: ms, sessionID: sessionID)
-            return
+            let body: JSON = ["ItemId": id, "PositionTicks": Int64(ms) * 10_000, "IsPaused": state == "paused",
+                              "PlaySessionId": sessionID, "CanSeek": true, "PlayMethod": method]
+            try await call(first ? "/Sessions/Playing" : "/Sessions/Playing/Progress", method: "POST", body: body, timeout: 10)
         }
-        let body: JSON = ["ItemId": id, "PositionTicks": Int64(ms) * 10_000, "IsPaused": state == "paused",
-                          "PlaySessionId": sessionID, "CanSeek": true, "PlayMethod": "DirectPlay"]
-        guard !Self.reportLock.withLock({ Self.stoppedSessions.contains(sessionID) }) else { return }
-        let first = Self.reportLock.withLock { Self.startedSessions.insert(sessionID).inserted }
-        try await call(first ? "/Sessions/Playing" : "/Sessions/Playing/Progress", method: "POST", body: body, timeout: 10)
     }
 
     /// Ends a playback session at a position; Jellyfin saves it as the resume point (or marks it
@@ -715,19 +735,21 @@ struct JellyfinBridge: Sendable {
         return Data(text.utf8)
     }
 
-    // Subtitle files are fetched by stream ID (`/library/streams/{id}.srt`), so each text
-    // subtitle's Jellyfin path is remembered under the ID given to it.
+    // Source and owner are both part of the part identity. Subtitle URLs
+    // travel in PlexStream.key, including on a cold read from the disk cache.
     private static let streamLock = NSLock()
-    nonisolated(unsafe) private static var subtitleKeys: [Int: String] = [:]
     nonisolated(unsafe) private static var selections: [Int: (audio: Int?, subtitle: Int?)] = [:]
 
-    static func subtitleKey(for streamID: Int) -> String? { streamLock.withLock { subtitleKeys[streamID] } }
+    /// Old cached entries used source * 1000. New IDs use a tagged 20-bit index.
+    private static func streamIndex(_ id: Int) -> Int {
+        id >= 1 << 62 ? id & 0xfffff : id % 1000
+    }
 
     static func setStreamSelection(partID: Int, audio: Int?, subtitle: Int?) {
         streamLock.withLock {
             var s = selections[partID] ?? (nil, nil)
-            if let audio { s.audio = audio % 1000 }
-            if let subtitle { s.subtitle = subtitle == 0 ? -1 : subtitle % 1000 }
+            if let audio { s.audio = streamIndex(audio) }
+            if let subtitle { s.subtitle = subtitle == 0 ? -1 : streamIndex(subtitle) }
             selections[partID] = s
         }
     }
@@ -948,7 +970,12 @@ struct JellyfinBridge: Sendable {
     /// A media source (one version of the file) as a Plex `Media` with one `Part`.
     private func mapSource(_ s: JSON, itemID: String, audio: Bool, item: JSON) -> JSON {
         let sourceID = s["Id"] as? String ?? itemID
-        let number = Self.number(sourceID)
+        // Keep version IDs stable for saved downloads and version preferences.
+        let versionID = Self.number(sourceID)
+        let identity = [serverID, userID, itemID, sourceID].map { "\($0.utf8.count):\($0)" }.joined()
+        let digest = identity.utf8.reduce(UInt64(1469598103934665603)) { ($0 ^ UInt64($1)) &* 1099511628211 }
+        let number = Int(digest & 0x3fff_ffff_ffff_ffff) | (1 << 62)
+        let streamBase = (number & 0x3ff_ffff_ffff) << 20 | (1 << 62)
         let streams = s["MediaStreams"] as? [JSON] ?? []
         let chosen = Self.selection(partID: number)
         let defaultAudio = chosen.audio ?? s["DefaultAudioStreamIndex"] as? Int
@@ -963,7 +990,8 @@ struct JellyfinBridge: Sendable {
         var plexStreams: [JSON] = []
         for st in streams {
             let index = st["Index"] as? Int ?? 0
-            let streamID = number * 1000 + index
+            guard (0..<0xfffff).contains(index) else { continue }
+            let streamID = streamBase | index
             var p: JSON = ["id": streamID, "index": index]
             p["codec"] = Self.codec(st["Codec"] as? String)
             p["language"] = st["Language"].flatMap { Locale.current.localizedString(forLanguageCode: $0 as? String ?? "") } ?? st["Language"]
@@ -997,7 +1025,6 @@ struct JellyfinBridge: Sendable {
                     let key = "/Videos/\(itemID)/\(sourceID)/Subtitles/\(index)/0/Stream.srt"
                     p["key"] = key
                     p["codec"] = "srt"
-                    Self.streamLock.withLock { Self.subtitleKeys[streamID] = key }
                 }
             default:
                 continue
@@ -1005,7 +1032,7 @@ struct JellyfinBridge: Sendable {
             plexStreams.append(p.filter { !($0.value is NSNull) })
         }
         if audio, item["HasLyrics"] as? Bool == true {
-            plexStreams.append(["id": number * 1000 + 999, "streamType": 4, "key": "/jellyfin/lyrics/\(itemID)", "codec": "lrc"])
+            plexStreams.append(["id": streamBase | 0xfffff, "streamType": 4, "key": "/jellyfin/lyrics/\(itemID)", "codec": "lrc"])
         }
 
         // Trickplay thumbnails (10.9+): the widest set up to 320 pixels, for scrubbing.
@@ -1019,7 +1046,7 @@ struct JellyfinBridge: Sendable {
             }
         }
         let width = video?["Width"] as? Int, height = video?["Height"] as? Int
-        var media: JSON = ["id": number, "container": container, "Part": [[
+        var media: JSON = ["id": versionID, "container": container, "Part": [[
             // The file's extension helps Apple's player recognize the format.
             "id": number, "key": "/\(audio ? "Audio" : "Videos")/\(itemID)/stream\(container.isEmpty ? "" : "." + container)"
                 + "?static=true&mediaSourceId=\(sourceID)",
@@ -1090,9 +1117,9 @@ extension JellyfinBridge {
         q += [.init(name: "VideoCodec", value: allowHEVC ? "h264,hevc" : "h264"), .init(name: "AudioCodec", value: "aac,ac3,eac3"),
               .init(name: "SegmentContainer", value: allowHEVC ? "mp4" : "ts"), .init(name: "TranscodingMaxAudioChannels", value: "6"),
               .init(name: "BreakOnNonKeyFrames", value: "false")]
-        if let audio = part?.selectedAudio { q.append(.init(name: "AudioStreamIndex", value: "\(audio.id % 1000)")) }
+        if let audio = part?.selectedAudio { q.append(.init(name: "AudioStreamIndex", value: "\(streamIndex(audio.id))")) }
         if let burnSubtitleID {
-            q += [.init(name: "SubtitleStreamIndex", value: "\(burnSubtitleID % 1000)"), .init(name: "SubtitleMethod", value: "Encode")]
+            q += [.init(name: "SubtitleStreamIndex", value: "\(streamIndex(burnSubtitleID))"), .init(name: "SubtitleMethod", value: "Encode")]
         }
         if let bitrate = quality.bitrate {
             let size = quality.resolution.split(separator: "x").compactMap { Int($0) }
@@ -1161,11 +1188,21 @@ enum JellyfinAuth {
     }
 
     /// True once the code was approved.
-    static func checkQuickConnect(_ server: ServerInfo, _ qc: QuickConnect) async -> Bool {
+    static func checkQuickConnect(_ server: ServerInfo, _ qc: QuickConnect) async throws -> Bool {
         var comps = URLComponents(string: server.url + "/QuickConnect/Connect")!
         comps.queryItems = [URLQueryItem(name: "secret", value: qc.secret)]
-        guard let url = comps.url, let (data, _) = try? await URLSession.shared.data(for: JellyfinBridge.request(url, token: nil)) else { return false }
-        return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["Authenticated"] as? Bool ?? false
+        guard let url = comps.url else { throw PlexError.invalidResponse }
+        let (data, response) = try await URLSession.shared.data(for: JellyfinBridge.request(url, token: nil, timeout: 10))
+        guard let http = response as? HTTPURLResponse else { throw PlexError.invalidResponse }
+        guard (200..<300).contains(http.statusCode) else {
+            if [400, 401, 403, 404, 410].contains(http.statusCode) {
+                throw PlexError.unsupported("Quick Connect expired or was declined. Request a new code.")
+            }
+            throw PlexError.http(http.statusCode, nil)
+        }
+        guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let authenticated = result["Authenticated"] as? Bool else { throw PlexError.invalidResponse }
+        return authenticated
     }
 
     static func signIn(_ server: ServerInfo, quickConnect qc: QuickConnect) async throws -> PlexServer {

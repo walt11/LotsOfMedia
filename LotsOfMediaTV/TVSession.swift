@@ -21,6 +21,16 @@ final class TVSession {
     private(set) var currentHomeUser: PlexHomeUser?
     /// The Plex Home profiles have been looked up (so whether to ask "Who's Watching?" is known).
     private(set) var homeUsersLoaded = false
+    private(set) var profileLoadFailed = false
+    private(set) var accountGeneration = UUID()
+    var needsProfileChoice: Bool {
+        selectedServer?.isJellyfin != true && token != nil &&
+            (homeUsers.count > 1 || homeUsers.contains(where: \.isProtected))
+    }
+    var profileScope: String {
+        let profile = selectedServer?.isJellyfin == true ? selectedServer?.jellyfinUserID : user?.uuid
+        return TVHomePinStore.scope(server: selectedServer?.id ?? "none", user: profile ?? "local")
+    }
     /// Bumped after playback or watch-state changes so pages reload.
     var contentVersion = 0
     let homePins = TVHomePinStore()
@@ -71,6 +81,18 @@ final class TVSession {
     @ObservationIgnored private var generation = UUID()
 
     init() {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-tvLiveSample") {
+            // UI tests use their own, in-memory server.
+            let sample = PlexServer(name: "Sample", clientIdentifier: "jellyfin:sample", accessToken: nil,
+                                    owned: true, connections: [], isManual: true)
+            servers = [sample]
+            api = PlexServerAPI(baseURL: URL(string: "http://127.0.0.1:1")!, token: nil, serverID: sample.id)
+            homeUsersLoaded = true
+            status = .connected
+            return
+        }
+        #endif
         // Back online after a drop (router restart, Wi-Fi blip): reconnect instead of staying failed.
         NetworkMonitor.shared.onChange { [weak self] connected in
             guard let self, connected, self.isSignedIn, case .failed = self.status else { return }
@@ -86,7 +108,11 @@ final class TVSession {
     var photoSections: [PlexDirectory] { sections.filter { $0.type == "photo" } }
 
     func bootstrap() async {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-tvLiveSample") { return }
+        #endif
         guard let token else {
+            homeUsersLoaded = true
             if isSignedIn { await connect() }   // Jellyfin only
             return
         }
@@ -96,8 +122,9 @@ final class TVSession {
         } else {
             await refreshAccount(token: token, reconnectIfNeeded: false)
         }
+        async let profiles: Void = loadHomeUsers()
         await connect()
-        await loadHomeUsers()
+        await profiles
     }
 
     private func refreshAccount(token: String, reconnectIfNeeded: Bool) async {
@@ -124,6 +151,8 @@ final class TVSession {
         beginIdentityChange()
         Keychain.set(newToken, for: "accountToken")
         Keychain.set(newToken, for: "primaryAccountToken")
+        homeUsers = []; homeUsersLoaded = false; profileLoadFailed = false
+        accountGeneration = UUID()
         token = newToken
         user = session.user
         currentHomeUser = nil
@@ -132,26 +161,32 @@ final class TVSession {
         if selectedServer == nil || !servers.contains(where: { $0.id == selectedServerID }) {
             selectedServerID = (servers.first { $0.owned } ?? servers.first)?.id
         }
+        async let profiles: Void = loadHomeUsers()
         await connect()
-        await loadHomeUsers()
+        await profiles
     }
 
     func signOut() {
         generation = UUID()
+        accountGeneration = UUID()
+        streamChoices.removeAll()
         // While the connection is still here: their last progress goes to the server.
         TVMusicPlayer.shared.stop()
         TVLiveNow.shared.stop()
         Keychain.set(nil as Data?, for: "accountToken")
         Keychain.set(nil as Data?, for: "primaryAccountToken")
-        ServerDirectory.shared.removeAll()
+        ServerDirectory.shared.replaceSessionServers([])
         LibraryCache.clear()
-        token = nil; user = nil; api = nil; servers = []; sections = []; homeUsers = []; currentHomeUser = nil; homeUsersLoaded = false
-        selectedServerID = nil
+        token = nil; user = nil; api = nil; sections = []; homeUsers = []; currentHomeUser = nil
+        servers = ServerDirectory.shared.servers
+        selectedServerID = selectedServer?.id
+        homeUsersLoaded = true; profileLoadFailed = false
         status = .idle
         LiveTVStore.shared.clearSession()
         TopShelfSnapshot.clear()
         TVTopShelfContentProvider.topShelfContentDidChange()
         TVSpotlight.shared.reset()
+        if !servers.isEmpty { Task { await connect() } }
     }
 
     /// A Jellyfin server just signed in to: saved, selected and connected.
@@ -169,42 +204,40 @@ final class TVSession {
         guard let token else { throw PlexError.notSignedIn }
         let gen = generation
         let discovered = try await PlexAccount.servers(token: token)
-        guard gen == generation else { return }
+        try Task.checkCancellation()
+        guard gen == generation else { throw CancellationError() }
         ServerDirectory.shared.setDiscovered(discovered)
         servers = ServerDirectory.shared.servers
     }
 
-    /// A Plex server by its address (one that isn't on the account, or not reachable through
-    /// plex.tv). `serverToken` defaults to the signed-in account's.
-    func addPlexServer(address: String, serverToken: String?) async throws {
-        var uri = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !uri.contains("://") { uri = "http://" + uri }
-        while uri.hasSuffix("/") { uri.removeLast() }
-        if URLComponents(string: uri)?.port == nil { uri += ":32400" }
-        let tok = (serverToken?.isEmpty ?? true) ? token : serverToken
-        let identity = try await ConnectionResolver.identify(uri: uri, token: tok)
-        let id = identity.machineIdentifier ?? uri
-        var server = ServerDirectory.shared.server(id: id)
-            ?? PlexServer(name: identity.friendlyName ?? URL(string: uri)?.host ?? "Plex Server", clientIdentifier: id,
-                          accessToken: tok, owned: true, connections: [], isManual: true)
-        server.connections = [PlexConnection(uri: uri, local: AppStateLocality.looksLocal(uri), relay: false)]
-            + server.connections.filter { $0.uri != uri }
-        server.accessToken = tok ?? server.accessToken
-        ServerDirectory.shared.upsert(server)
-        ServerDirectory.shared.setEndpoint(uri, for: id)
-        servers = ServerDirectory.shared.servers
+    /// Verify the address the viewer entered, then use that same connection. Racing
+    /// automatic addresses here could switch right back to a relay after a successful test.
+    func addPlexServer(address: String, serverToken: String?, expectedID: String? = nil) async throws {
+        let gen = generation
+        let result = try await TVPlexRoute.verify(address: address, explicitToken: serverToken,
+                                                  accountToken: token, servers: servers, expectedID: expectedID)
+        try Task.checkCancellation()
+        guard gen == generation else { throw CancellationError() }
+        let server = result.server
         beginIdentityChange()
-        selectedServerID = id
-        await connect()
+        ServerDirectory.shared.upsert(server)
+        ServerDirectory.shared.setEndpoint(result.api.baseURL.absoluteString, for: server.id)
+        servers = ServerDirectory.shared.servers
+        selectedServerID = server.id
+        api = result.api
+        sections = result.sections
+        status = .connected
+        contentVersion += 1
     }
 
     /// Removes a Jellyfin server (signing out of it) or a Plex server added by address.
     func removeServer(_ server: PlexServer) async {
-        if server.isJellyfin { await JellyfinAuth.signOut(server) }
+        let active = selectedServer?.id == server.id
+        if active { beginIdentityChange() }
         ServerDirectory.shared.remove(id: server.id)
         servers = ServerDirectory.shared.servers
-        if selectedServerID == server.id {
-            beginIdentityChange()
+        if server.isJellyfin { Task { await JellyfinAuth.signOut(server) } }
+        if active {
             selectedServerID = (servers.first { $0.owned } ?? servers.first)?.id
             await connect()
         }
@@ -221,6 +254,7 @@ final class TVSession {
     /// progress to the old connection), and in-flight connections are made stale.
     private func beginIdentityChange() {
         generation = UUID()
+        streamChoices.removeAll()
         TVMusicPlayer.shared.stop()
         TVLiveNow.shared.stop()
         LiveTVStore.shared.clearSession()
@@ -269,13 +303,21 @@ final class TVSession {
 
     // MARK: Plex Home
 
-    private func loadHomeUsers() async {
+    func loadHomeUsers() async {
         guard let primaryToken else { homeUsersLoaded = true; return }
-        let gen = generation
-        let users = (try? await PlexAccount.homeUsers(token: primaryToken)) ?? []
-        guard gen == generation else { return }
-        homeUsers = users
-        homeUsersLoaded = true
+        profileLoadFailed = false
+        let token = primaryToken
+        do {
+            let users = try await PlexAccount.homeUsers(token: token)
+            guard token == self.primaryToken else { return }
+            guard !users.isEmpty else { throw PlexError.invalidResponse }
+            homeUsers = users
+            homeUsersLoaded = true
+        } catch {
+            guard token == self.primaryToken else { return }
+            profileLoadFailed = true
+            homeUsersLoaded = false
+        }
     }
 
     /// Plex Home profiles belong to the Plex account: not offered while a Jellyfin server is in use.
@@ -284,7 +326,7 @@ final class TVSession {
     var jellyfinUser: String? { selectedServer?.isJellyfin == true ? selectedServer?.jellyfinUserName ?? "Jellyfin user" : nil }
 
     func switchUser(_ homeUser: PlexHomeUser, pin: String?) async throws {
-        guard let primaryToken else { return }
+        guard let primaryToken else { throw PlexError.notSignedIn }
         let gen = generation
         let userToken = try await PlexAccount.switchUser(homeUser, pin: pin, token: primaryToken)
         let session = try await PlexAccount.prepareSession(token: userToken)
@@ -304,7 +346,37 @@ final class TVSession {
         currentHomeUser = homeUser
         ServerDirectory.shared.replaceSessionServers(session.servers)
         servers = ServerDirectory.shared.servers
+        selectedServerID = selectedServer?.id
         await connect()
+    }
+
+    // Only explicit picks on the detail page outrank language defaults.
+    private var streamChoices: [String: LanguagePreference.Change] = [:]
+    func setStreamChoice(for item: PlexMetadata, part: PlexPart, audio: Int?, subtitle: Int?) {
+        let key = "\(item.ratingKey)|\(part.id)"
+        var choice = streamChoices[key] ?? .init()
+        if let audio { choice.audioStreamID = audio }
+        if let subtitle { choice.subtitleStreamID = subtitle }
+        streamChoices[key] = choice
+    }
+
+    func streamChoice(for item: PlexMetadata) -> LanguagePreference.Change {
+        guard let part = item.primaryPart else { return .init() }
+        return streamChoices["\(item.ratingKey)|\(part.id)"] ?? .init()
+    }
+
+    func applyingPreferredStreams(to item: PlexMetadata, api: PlexServerAPI) async -> PlexMetadata {
+        let scope = TVLanguagePreference.scope(session: self)
+        let explicit = streamChoice(for: item)
+        var change = LanguagePreference.change(for: item.primaryPart, audio: TVLanguagePreference.audio(scope: scope),
+                                                subtitle: TVLanguagePreference.subtitle(scope: scope)) ?? .init()
+        if let audio = explicit.audioStreamID { change.audioStreamID = audio }
+        if let sub = explicit.subtitleStreamID { change.subtitleStreamID = sub }
+        guard change != .init() else { return item }
+        if let part = item.primaryPart,
+           (change.audioStreamID == nil || change.audioStreamID == part.selectedAudio?.id),
+           (change.subtitleStreamID == nil || change.subtitleStreamID == (part.selectedSubtitle?.id ?? 0)) { return item }
+        return await api.playbackSelection(item, applying: change)
     }
 
     // MARK: Helpers
@@ -449,5 +521,95 @@ final class TVHomePinStore {
     private func save(_ settings: Settings, for scope: String) {
         profiles[scope] = settings
         if let data = try? JSONEncoder().encode(profiles) { defaults.set(data, forKey: Self.storageKey) }
+    }
+}
+
+/// A numeric address in the shared IPv4 range is not proof that a VPN is running.
+/// Only remember it after Plex identifies itself and returns a live library response.
+struct TVPlexRoute {
+    let server: PlexServer
+    let api: PlexServerAPI
+    let sections: [PlexDirectory]
+
+    static func isTailscaleIP(_ url: URL?) -> Bool {
+        guard let host = url?.host else { return false }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4, parts.allSatisfy({ UInt8($0) != nil }),
+              parts[0] == "100", let second = UInt8(parts[1]) else { return false }
+        return (64...127).contains(second)
+    }
+
+    static func baseURL(_ address: String) throws -> URL {
+        var raw = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !raw.contains("://") { raw = "http://" + raw }
+        guard var parts = URLComponents(string: raw), let scheme = parts.scheme?.lowercased(),
+              ["http", "https"].contains(scheme), let host = parts.host, !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              (1...65535).contains(parts.port ?? 32400) else {
+            throw PlexError.unsupported("Enter the server address and port without a password or web link.")
+        }
+        parts.scheme = scheme
+        if parts.port == nil { parts.port = 32400 }
+        while parts.path.hasSuffix("/") { parts.path.removeLast() }
+        if parts.path == "/web" { parts.path = "" }
+        guard let url = parts.url else { throw PlexError.invalidResponse }
+        return url
+    }
+
+    /// A numeric Tailscale route must answer directly. Keep normal proxy
+    /// redirects working for servers added with their regular web address.
+    final class DirectOnly: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    static func verify(address: String, explicitToken: String?, accountToken: String?, servers: [PlexServer],
+                       expectedID: String? = nil, session: URLSession = .shared) async throws -> TVPlexRoute {
+        let url = try baseURL(address)
+        let sharedIP = isTailscaleIP(url)
+        func read(_ path: String, token: String?) async throws -> PlexContainer {
+            var request = URLRequest(url: url.appendingPathComponent(path), cachePolicy: .reloadIgnoringLocalCacheData,
+                                     timeoutInterval: 10)
+            PlexClient.headers(token: token).forEach { request.setValue($1, forHTTPHeaderField: $0) }
+            let (data, response) = try await session.data(for: request, delegate: sharedIP ? DirectOnly() : nil)
+            guard let http = response as? HTTPURLResponse else { throw PlexError.invalidResponse }
+            guard http.statusCode == 200 else { throw PlexError.http(http.statusCode, nil) }
+            return try JSONDecoder().decode(PlexResponse.self, from: data).MediaContainer
+        }
+
+        let supplied = explicitToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let originalToken = supplied.isEmpty ? accountToken : supplied
+        let identity = try await read("identity", token: sharedIP ? nil : originalToken)
+        let id = identity.machineIdentifier ?? (sharedIP ? "" : url.absoluteString)
+        guard !id.isEmpty, !id.hasPrefix(JellyfinBridge.idPrefix) else {
+            throw PlexError.unsupported("This address did not return a Plex server ID. Check the address and port.")
+        }
+        if let expectedID, expectedID != id {
+            throw PlexError.unsupported("This address now belongs to a different Plex server. Scan again.")
+        }
+        let known = servers.first { $0.id == id }
+        // Never send a general account token to an unrecognized shared-network IP.
+        let fallback = sharedIP && known == nil ? nil : accountToken
+        let token = supplied.isEmpty ? (known?.accessToken ?? fallback) : supplied
+        try Task.checkCancellation()
+        let library: PlexContainer
+        do {
+            library = try await read("library/sections", token: token)
+        } catch PlexError.http(let status, _) where sharedIP && known == nil && token == nil && [401, 403].contains(status) {
+            throw PlexError.unsupported("Plex answered. Sign in and refresh the server list, then add this address again.")
+        }
+        if sharedIP, let returnedID = library.machineIdentifier, returnedID != id { throw PlexError.invalidResponse }
+        var server = known ?? PlexServer(name: identity.friendlyName ?? url.host ?? "Plex Server",
+                                         clientIdentifier: id, accessToken: token, owned: true,
+                                         connections: [], isManual: true)
+        let uri = url.absoluteString
+        var route = PlexConnection(uri: uri, local: AppStateLocality.looksLocal(uri), relay: false)
+        if sharedIP { route.addedByUser = true }
+        server.connections = [route] + server.connections.filter { $0.uri != uri && $0.addedByUser != true }
+        server.accessToken = token
+        return TVPlexRoute(server: server, api: PlexServerAPI(baseURL: url, token: token, serverID: id),
+                           sections: library.directories)
     }
 }

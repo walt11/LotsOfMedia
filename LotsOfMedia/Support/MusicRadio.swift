@@ -74,10 +74,14 @@ enum MusicRadio {
 
 extension AppState {
     /// Plays a radio station built from one song.
-    func startRadio(from track: PlexMetadata) async {
-        guard let api = browseAPI, let sid = selectedServerID,
-              let tracks = try? await MusicRadio.tracks(seed: track, api: api), !tracks.isEmpty else { return }
-        AudioPlayer.shared.play(tracks, serverID: sid)
+    func startRadio(from track: PlexMetadata, source: AudioPlayer.Entry? = nil) async {
+        let api = source == nil ? browseAPI : source?.authorizedAPI
+        guard let api, let tracks = try? await MusicRadio.tracks(seed: track, api: api), !tracks.isEmpty,
+              ServerDirectory.shared.authorizes(api), !Task.isCancelled else { return }
+        if let source {
+            guard AudioPlayer.shared.current == source, source.isCurrentOwner else { return }
+        } else if selectedServerID != api.serverID { return }
+        AudioPlayer.shared.play(tracks, serverID: api.serverID)
     }
 }
 
@@ -86,7 +90,7 @@ extension AppState {
 /// (per profile and server) for Recently Played and the Playlists row.
 enum PlaylistPlays {
     private static func key(serverID: String) -> String {
-        "playlistPlays." + MediaPreferences.scope(user: UserDefaults.standard.string(forKey: "currentUserUUID"), server: serverID)
+        "playlistPlays." + MediaPreferences.scope(user: AudioPlayer.Entry.owner(for: serverID), server: serverID)
     }
 
     static func record(_ ratingKey: String, serverID: String, at date: Date = Date()) {
@@ -121,7 +125,7 @@ enum ManualPlays {
     }
 
     private static func key(serverID: String) -> String {
-        "manualPlays." + MediaPreferences.scope(user: UserDefaults.standard.string(forKey: "currentUserUUID"), server: serverID)
+        "manualPlays." + MediaPreferences.scope(user: AudioPlayer.Entry.owner(for: serverID), server: serverID)
     }
 
     static func record(albumKey: String, title: String, art: String?, song: String? = nil, serverID: String) {

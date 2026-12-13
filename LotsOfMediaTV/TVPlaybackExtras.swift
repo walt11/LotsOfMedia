@@ -53,6 +53,86 @@ enum TVDisplayMatch {
 
 // MARK: - Transport controls
 
+/// Picture size is remembered for each movie or series. Transport controls stay at screen size.
+enum TVPictureSize: Hashable {
+    case fit, fill, manual(CGFloat)
+
+    var title: String {
+        switch self {
+        case .fit: "Fit to Screen"
+        case .fill: "Zoom to Fill"
+        case .manual(let factor): "\(Int((factor * 100).rounded()))%"
+        }
+    }
+
+    func scale(video: CGSize, in screen: CGSize) -> CGFloat {
+        switch self {
+        case .fit: return 1
+        case .manual(let factor): return factor
+        case .fill:
+            guard video.width > 0, video.height > 0, screen.width > 0, screen.height > 0 else { return 1 }
+            let horizontal = screen.width / video.width
+            let vertical = screen.height / video.height
+            return max(horizontal, vertical) / min(horizontal, vertical)
+        }
+    }
+
+    static let vlcChoices: [Self] = [.fit, .fill, .manual(0.5), .manual(0.75), .manual(1.25), .manual(1.5), .manual(2)]
+    static let symbol = "arrow.up.left.and.arrow.down.right"
+
+    @MainActor static func scope(session: TVSession, api: PlexServerAPI?) -> String? {
+        guard let api else { return nil }
+        let profile = api.isJellyfin ? ServerDirectory.shared.server(id: api.serverID)?.jellyfinUserID
+                                    : (session.currentHomeUser?.uuid ?? session.user?.uuid)
+        return TVHomePinStore.scope(server: api.serverID, user: profile ?? "local")
+    }
+
+    static func preferenceKey(for item: PlexMetadata, scope: String?) -> String? {
+        guard item.isPlayableVideo, let scope, !item.ratingKey.isEmpty else { return nil }
+        let series = item.grandparentRatingKey ?? item.grandparentKey?.split(separator: "/").last.map(String.init)
+        let titleKey: String
+        if item.kind == .episode, let series, !series.isEmpty {
+            titleKey = "series." + series
+        } else {
+            titleKey = "item." + item.ratingKey
+        }
+        return "tv.picture." + String(scope.utf8.count) + ":" + scope + titleKey
+    }
+
+    static func saved(for key: String?, defaults: UserDefaults = .standard) -> Self {
+        guard let key, let stored = defaults.object(forKey: key) as? Double else { return .fit }
+        if stored == 0 { return .fill }
+        let manual = Self.manual(CGFloat(stored))
+        return vlcChoices.contains(manual) ? manual : .fit
+    }
+
+    func save(for key: String?, defaults: UserDefaults = .standard) {
+        guard let key else { return }
+        switch self {
+        case .fit: defaults.removeObject(forKey: key)
+        case .fill: defaults.set(0.0, forKey: key)
+        case .manual(let scale): defaults.set(Double(scale), forKey: key)
+        }
+    }
+
+    var nativeGravity: AVLayerVideoGravity { self == .fill ? .resizeAspectFill : .resizeAspect }
+
+    @MainActor static func menu(for player: AVPlayerViewController, remember: @escaping (Self) -> Void) -> UIMenu {
+        UIMenu(title: "Picture Size", image: UIImage(systemName: symbol), children: [
+            UIDeferredMenuElement.uncached { [weak player] completion in
+                guard let player else { return completion([]) }
+                completion([Self.fit, .fill].map { size in
+                    let gravity = size.nativeGravity
+                    return UIAction(title: size.title, state: player.videoGravity == gravity ? .on : .off) { [weak player] _ in
+                        player?.videoGravity = gravity
+                        remember(size)
+                    }
+                })
+            }
+        ])
+    }
+}
+
 enum TVPlaybackPosition {
     /// Leave a short tail so the viewer can see the ending before the player advances or closes.
     static func endTarget(durationMs: Int, after positionMs: Int) -> Int? {
@@ -64,8 +144,29 @@ enum TVPlaybackPosition {
 
 // MARK: - Up Next
 
-/// The next episode after the one playing, and when to offer it: at the final credits, or 30
-/// seconds before the end when the episode has no credits marker.
+/// Each TV profile controls if and when a video may start its successor.
+enum TVAutoplay: String, CaseIterable {
+    case off = "Off"
+    case end = "At Actual End"
+    case credits = "At Final Credits"
+
+    static func mode(scope: String, defaults: UserDefaults = .standard) -> Self {
+        defaults.string(forKey: "tv.autoplay." + scope).flatMap(Self.init(rawValue:)) ?? .credits
+    }
+    func save(scope: String, defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: "tv.autoplay." + scope)
+    }
+
+    /// The preview is independent of the decision to advance. Without an explicit
+    /// final-credit marker only the player’s own end event can advance the queue.
+    func allowsEarlyAdvance(_ item: PlexMetadata, time: Int, duration: Int) -> Bool {
+        self == .credits && item.markers.contains {
+            $0.isCredits && $0.final == true && $0.startTimeOffset > duration / 2 &&
+            $0.startTimeOffset <= time && $0.startTimeOffset < duration
+        }
+    }
+}
+
 enum TVUpNext {
     /// How long the countdown runs before the next episode starts by itself.
     static let countdown = 10
@@ -134,7 +235,7 @@ struct TVUpNextCard: View {
                 .frame(width: 320, height: 180)
                 .clipShape(RoundedRectangle(cornerRadius: 14))
             VStack(alignment: .leading, spacing: 10) {
-                Text("UP NEXT IN \(secondsLeft)").font(.caption.weight(.bold)).tracking(1.5).foregroundStyle(.secondary)
+                Text(secondsLeft > 0 ? "UP NEXT IN \(secondsLeft)" : "UP NEXT").font(.caption.weight(.bold)).tracking(1.5).foregroundStyle(.secondary)
                 Text(next.grandparentTitle ?? next.title).font(.headline).lineLimit(1)
                 Text(TVUpNext.label(next)).font(.callout).foregroundStyle(.secondary).lineLimit(1)
                 HStack(spacing: 20) {
@@ -189,6 +290,7 @@ enum TVChapterMarkers {
         let durationMs = item.duration ?? 0
         var markers: [AVTimedMetadataGroup] = []
         for (i, chapter) in chapters.enumerated() {
+            guard !Task.isCancelled else { return [] }
             let endMs = chapter.endTimeOffset ?? (i + 1 < chapters.count ? chapters[i + 1].startTimeOffset : durationMs)
             let range = CMTimeRange(start: CMTime(value: CMTimeValue(chapter.startTimeOffset), timescale: 1000),
                                     end: CMTime(value: CMTimeValue(max(endMs, chapter.startTimeOffset + 1000)), timescale: 1000))
@@ -203,7 +305,10 @@ enum TVChapterMarkers {
                 image = await ImageLoader.shared.image(for: url)
             }
             if image == nil { image = await previews?.image(atMs: chapter.startTimeOffset + 5000) }
-            if let data = image?.jpegData(compressionQuality: 0.8) {
+            guard !Task.isCancelled else { return [] }
+            if let image, let data = await Task.detached(priority: .utility, operation: {
+                image.jpegData(compressionQuality: 0.8)
+            }).value {
                 let art = AVMutableMetadataItem()
                 art.identifier = .commonIdentifierArtwork
                 art.value = data as NSData

@@ -187,6 +187,8 @@ struct TVJellyfinSignInView: View {
         working = true
         error = nil
         defer { working = false }
+        pollTask?.cancel()
+        quickConnect = nil
         do { await finish(try await JellyfinAuth.signIn(server, username: username, password: password)) }
         catch { self.error = error.localizedDescription }
     }
@@ -198,12 +200,23 @@ struct TVJellyfinSignInView: View {
             quickConnect = qc
             pollTask?.cancel()
             pollTask = Task {
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(3))
-                    if await JellyfinAuth.checkQuickConnect(server, qc) {
-                        do { await finish(try await JellyfinAuth.signIn(server, quickConnect: qc)) } catch { self.error = error.localizedDescription }
-                        return
+                let deadline = Date().addingTimeInterval(180)
+                defer { if !Task.isCancelled { quickConnect = nil } }
+                do {
+                    while Date() < deadline {
+                        try await Task.sleep(for: .seconds(3))
+                        if try await JellyfinAuth.checkQuickConnect(server, qc) {
+                            try Task.checkCancellation()
+                            let account = try await JellyfinAuth.signIn(server, quickConnect: qc)
+                            try Task.checkCancellation()
+                            await finish(account)
+                            return
+                        }
                     }
+                    error = "This code expired. Choose Show a Code to try again."
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    self.error = "Quick Connect stopped. \(error.localizedDescription) Choose Show a Code to retry."
                 }
             }
         } catch {
@@ -218,68 +231,270 @@ struct TVJellyfinSignInView: View {
     }
 }
 
-/// Settings → Add Plex Server: servers on your Plex account appear on their own (Refresh picks up
-/// a new or newly shared one); others are added by address. Signs in to Plex first when only
-/// Jellyfin is set up.
+/// Discover the Plex servers available to this profile and optionally browse
+/// a read-only Tailscale inventory for machines with a different name.
 struct TVAddPlexServerView: View {
     @Environment(TVSession.self) private var session
     @Environment(\.dismiss) private var dismiss
     @State private var address = ""
     @State private var serverToken = ""
-    @State private var working = false
     @State private var message: String?
     @State private var signingIn = false
+    @State private var showingDirectory = false
+    @State private var devices: [TVTailscaleDirectory.Device]?
+    @State private var matches: [TVPlexDiscovery.Match] = []
+    @State private var scanID = 0
+    @State private var scanning = false
+    @State private var loading: Task<Void, Never>?
+
+    private var sample: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments.contains("-tvServerPickerSample")
+        #else
+        false
+        #endif
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 30) {
-            Text("Add Plex Server").font(TVTheme.title(64))
-            if session.token == nil {
-                Text("Sign in to Plex to see the servers on your account.").font(.title3).foregroundStyle(.secondary)
-                Button("Sign In to Plex") { signingIn = true }.buttonStyle(TVActionStyle())
-            } else {
-                Text("Servers on your Plex account appear in Settings on their own.").font(.title3).foregroundStyle(.secondary)
-                Button(working ? "Refreshing…" : "Refresh Server List") { Task { await refresh() } }
-                    .buttonStyle(TVActionStyle()).disabled(working)
+        HStack(alignment: .top, spacing: 100) {
+            VStack(alignment: .leading, spacing: 26) {
+                Text("Add Plex Server").font(TVTheme.title(58))
+                if session.token == nil && !sample {
+                    Button("Sign In to Plex") { signingIn = true }.buttonStyle(TVActionStyle())
+                } else {
+                    Text("Refresh your Plex servers and look for matching devices on Tailscale.")
+                        .font(.callout).foregroundStyle(TVTheme.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Button { scanID += 1 } label: {
+                    Label(scanning ? "Scanning…" : "Refresh Server List", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(TVActionStyle())
+                .accessibilityIdentifier("plex-refresh")
+                .disabled(scanning || loading != nil)
+
+                Divider().padding(.vertical, 6)
+                Text("Add by address").font(.title3.bold())
+                Text("Enter an IP address or a MagicDNS name. Plex uses port 32400 by default.")
+                    .font(.caption).foregroundStyle(TVTheme.secondary).fixedSize(horizontal: false, vertical: true)
+                TextField("Server address or name", text: $address).keyboardType(.URL)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                SecureField("Plex token (optional)", text: $serverToken)
+                Button("Add Server") { connect(address, token: serverToken) }
+                    .buttonStyle(TVActionStyle()).disabled(address.isEmpty || loading != nil)
+                if loading != nil {
+                    ProgressView("Checking Plex…")
+                } else if let message {
+                    Text(message).font(.caption).foregroundStyle(TVTheme.secondary).lineLimit(4)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            VStack(alignment: .leading, spacing: 18) {
-                Text("Or add one by its address").font(.title3.bold()).padding(.top, 20)
-                TextField("Address, like 192.168.1.10:32400", text: $address).keyboardType(.URL).frame(width: 900)
-                TextField(session.token == nil ? "Plex token" : "Plex token (optional)", text: $serverToken).frame(width: 900)
-                Button(working ? "Connecting…" : "Add Server") { Task { await add() } }
-                    .buttonStyle(TVActionStyle()).disabled(address.isEmpty || working)
-            }
-            if let message { Text(message).foregroundStyle(.secondary) }
-            Spacer()
+            .frame(width: 735, alignment: .leading)
+            .focusSection()
+            tailnet
         }
-        .padding(80)
+        .padding(.horizontal, 95)
+        .padding(.vertical, 54)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(TVTheme.background.ignoresSafeArea())
+        .task(id: scanID) { await scan(scanID) }
         .fullScreenCover(isPresented: $signingIn) { TVSignInView() }
-        .onChange(of: session.token) { _, token in if token != nil { signingIn = false; dismiss() } }
-    }
-
-    private func refresh() async {
-        working = true
-        defer { working = false }
-        let before = Set(session.servers.map(\.id))
-        do {
-            try await session.refreshServers()
-            let added = session.servers.filter { !before.contains($0.id) }.count
-            message = added == 0 ? "No new servers on your account." : "Added \(added) server\(added == 1 ? "" : "s")."
-        } catch {
-            message = error.localizedDescription
+        .fullScreenCover(isPresented: $showingDirectory) {
+            TVTailscaleDirectoryView { list in
+                devices = list
+                showingDirectory = false
+            }
         }
-    }
-
-    private func add() async {
-        working = true
-        message = nil
-        defer { working = false }
-        do {
-            try await session.addPlexServer(address: address, serverToken: serverToken)
+        .onChange(of: session.token) { _, _ in
+            signingIn = false
+            devices = nil
+            matches = []
             dismiss()
-        } catch {
-            message = "Couldn't add that server. \(error.localizedDescription)"
         }
+        .onDisappear { loading?.cancel(); loading = nil; serverToken = "" }
+    }
+
+    private var tailnet: some View {
+        let matchedHosts = Set(matches.compactMap { $0.url.host })
+        let others = (devices ?? []).filter { !matchedHosts.contains($0.address) }
+        return VStack(alignment: .leading, spacing: 24) {
+            HStack(spacing: 18) {
+                Image(systemName: "network").foregroundStyle(.orange)
+                Text("Tailscale Devices").font(.title2.bold())
+                Spacer()
+                if scanning { ProgressView() }
+            }
+            Text("Connect Tailscale on this Apple TV. Choose a server below to use its Tailscale address.")
+                .font(.caption).foregroundStyle(TVTheme.secondary).fixedSize(horizontal: false, vertical: true)
+            if matches.isEmpty && others.isEmpty {
+                VStack(spacing: 16) {
+                    Image(systemName: "server.rack").font(.system(size: 52)).foregroundStyle(TVTheme.secondary)
+                    Text(scanning ? "Looking for Plex servers…" : "No matching servers found")
+                        .font(.callout.bold())
+                    if !scanning {
+                        Text("Try the name shown in Tailscale, or load the device list below.")
+                            .font(.caption).foregroundStyle(TVTheme.secondary).multilineTextAlignment(.center)
+                    }
+                }
+                .padding(42).frame(maxWidth: .infinity)
+                .background(TVTheme.surface, in: RoundedRectangle(cornerRadius: 22))
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        ForEach(matches) { match in
+                            let active = session.status == .connected && session.api?.baseURL == match.url
+                            Button { connect(match.url.absoluteString, expectedID: match.serverID) } label: {
+                                TVSettingsRow(icon: "server.rack", tint: .orange, title: match.name,
+                                    subtitle: "Plex · \(match.url.host ?? ""):\(match.url.port ?? 32400)") {
+                                    Image(systemName: active ? "checkmark" : "chevron.right")
+                                }
+                            }
+                            .accessibilityIdentifier("tailscale-server-\(match.serverID)")
+                        }
+                        if !others.isEmpty {
+                            Text("Choose a device to check it for Plex.").font(.caption)
+                                .foregroundStyle(TVTheme.secondary).padding(.top, 12)
+                        }
+                        ForEach(others) { device in
+                            Button { connect(device.address) } label: {
+                                TVSettingsRow(icon: "network", tint: .indigo, title: device.name, subtitle: device.address) {
+                                    Image(systemName: "chevron.right")
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 18).padding(.vertical, 14)
+                    .buttonStyle(TVSettingsRowStyle())
+                    .disabled(loading != nil)
+                }
+                .padding(.horizontal, -18)
+                .frame(maxHeight: min(475, 26 + CGFloat(matches.count + others.count) * 113 + (others.isEmpty ? 0 : 64)))
+            }
+            if devices != nil {
+                Button("Hide Device List") { devices = nil }.buttonStyle(TVActionStyle(compact: true))
+            } else {
+                Button { showingDirectory = true } label: {
+                    Label("Load Tailscale Device List", systemImage: "list.bullet")
+                }
+                .buttonStyle(TVActionStyle())
+                .accessibilityIdentifier("tailscale-list")
+                .disabled(loading != nil)
+                Text("Optional · Requires read-only access to your Tailscale device list.")
+                    .font(.caption).foregroundStyle(TVTheme.secondary)
+            }
+        }
+        .padding(.top, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .focusSection()
+    }
+
+    @MainActor private func scan(_ ticket: Int) async {
+        scanning = true
+        defer { if scanID == ticket { scanning = false } }
+        #if DEBUG
+        if sample {
+            if ticket == 0, ProcessInfo.processInfo.arguments.contains("-tvServerPickerEmpty") { return }
+            matches = [.init(name: "Living Room NAS", url: URL(string: "http://100.80.0.2:32400")!, serverID: "sample")]
+            return
+        }
+        #endif
+        message = nil
+        let before = Set(session.servers.map(\.id))
+        if ticket != 0, session.token != nil {
+            do {
+                try await session.refreshServers()
+                let added = session.servers.filter { !before.contains($0.id) }.count
+                if added > 0 { message = "Added \(added) Plex server\(added == 1 ? "" : "s") in Settings." }
+            } catch {
+                guard !Task.isCancelled, ticket == scanID else { return }
+                message = "Couldn’t refresh Plex. Checking saved servers."
+            }
+        }
+        guard !Task.isCancelled, ticket == scanID else { return }
+        matches = []
+        await TVPlexDiscovery.scan(servers: session.servers) { match in
+            guard !Task.isCancelled, ticket == scanID else { return }
+            matches.append(match)
+        }
+    }
+
+    private func connect(_ value: String, token: String? = nil, expectedID: String? = nil) {
+        guard loading == nil else { return }
+        if sample { message = "Sample server selected."; return }
+        message = nil
+        loading = Task { @MainActor in
+            defer { loading = nil }
+            do {
+                let route = try await TVPlexDiscovery.addressForEntry(value)
+                try Task.checkCancellation()
+                try await session.addPlexServer(address: route, serverToken: token, expectedID: expectedID)
+                dismiss()
+            } catch {
+                guard !Task.isCancelled else { return }
+                if token == nil { address = value; serverToken = "" }
+                if (error as? URLError)?.code == .appTransportSecurityRequiresSecureConnection {
+                    message = "Use HTTPS or enter the numeric Tailscale address while connected."
+                } else if let issue = error as? PlexError {
+                    message = issue.localizedDescription
+                } else {
+                    message = "Plex didn’t answer. Check Tailscale and the server port."
+                }
+            }
+        }
+    }
+}
+
+private struct TVTailscaleDirectoryView: View {
+    let didLoad: ([TVTailscaleDirectory.Device]) -> Void
+    @State private var clientID = ""
+    @State private var secret = ""
+    @State private var request: Task<Void, Never>?
+    @State private var message: String?
+    private static let instructions = TVSignInView.qrCode("https://tailscale.com/docs/features/oauth-clients")
+
+    var body: some View {
+        HStack(spacing: 100) {
+            form
+            if let instructions = Self.instructions {
+                VStack(spacing: 22) {
+                    Image(uiImage: instructions).interpolation(.none).resizable()
+                        .frame(width: 280, height: 280).padding(24)
+                        .background(.white, in: RoundedRectangle(cornerRadius: 18))
+                        .accessibilityLabel("QR code for Tailscale’s OAuth client guide")
+                    Text("Scan for setup instructions").font(.callout.weight(.medium))
+                    Text("tailscale.com").font(.caption).foregroundStyle(TVTheme.secondary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(TVTheme.background.ignoresSafeArea())
+        .onDisappear { request?.cancel(); secret = ""; clientID = "" }
+    }
+
+    private var form: some View {
+        VStack(alignment: .leading, spacing: 28) {
+            Text("Tailscale Device List").font(TVTheme.title(54))
+            Text("Create a Tailscale OAuth client with only the Devices Core read permission (devices:core:read).")
+                .font(.callout)
+            Text("Only Tailscale receives these credentials. LotsOfMedia clears the list when you leave Add Plex Server and never saves the secret.")
+                .font(.caption).foregroundStyle(TVTheme.secondary)
+            TextField("OAuth client ID", text: $clientID).textInputAutocapitalization(.never).autocorrectionDisabled()
+            SecureField("OAuth client secret", text: $secret)
+            Button(request == nil ? "Load Devices" : "Loading…") {
+                request = Task { @MainActor in
+                    defer { request = nil; secret = "" }
+                    do {
+                        let devices = try await TVTailscaleDirectory.devices(clientID: clientID, secret: secret)
+                        try Task.checkCancellation()
+                        if devices.isEmpty { message = "No authorized devices with Tailscale IPv4 addresses were found." }
+                        else { didLoad(devices) }
+                    } catch {
+                        if !Task.isCancelled { message = error.localizedDescription }
+                    }
+                }
+            }
+            .buttonStyle(TVActionStyle()).disabled(clientID.isEmpty || secret.isEmpty || request != nil)
+            if let message { Text(message).font(.callout).foregroundStyle(TVTheme.secondary) }
+        }
+        .frame(width: 960)
     }
 }

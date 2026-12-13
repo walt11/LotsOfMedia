@@ -156,3 +156,126 @@ struct StorageCleanupView: View {
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
+
+
+/// Keep the partially readable list usable until the user explicitly chooses recovery.
+struct DownloadRecoveryNotice: View {
+    @Environment(DownloadManager.self) private var downloads
+    @State private var confirming = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Downloads need attention", systemImage: "exclamationmark.triangle").font(.headline)
+            Text("The download list could not be fully read. Files are preserved. Unlock this device and reopen the app first.")
+            Button("Rebuild Download List") { confirming = true }
+        }
+        .confirmationDialog("Rebuild from readable entries?", isPresented: $confirming, titleVisibility: .visible) {
+            Button("Keep Files and Rebuild") { downloads.repairIndex() }
+        } message: {
+            Text("The damaged list will be archived. Files without a readable entry stay on disk but may need to be downloaded again to appear here.")
+        }
+    }
+}
+
+struct TravelReadinessView: View {
+    @Environment(DownloadManager.self) private var downloads
+    let music: Bool
+    @State private var verified: Set<String>?
+    @State private var checking = false
+    @State private var message: String?
+    private var records: [DownloadRecord] {
+        downloads.records.filter { $0.isAudio == music && $0.replacementFor == nil }
+    }
+    private var playlists: [DownloadCollection] { downloads.collections.filter { $0.isAudio == music } }
+
+    var body: some View {
+        List {
+            Section {
+                if let verified {
+                    let pending = records.filter { $0.progress(for: downloads.activeUserID)?.pending == true }.count
+                    Label("\(verified.count) of \(records.count) files ready", systemImage: "externaldrive.badge.checkmark")
+                    Label("\(pending) progress updates waiting to sync", systemImage: "arrow.triangle.2.circlepath")
+                    if pending > 0 {
+                        Button("Sync Progress") { Task { await downloads.syncOfflineProgress() } }
+                            .disabled(checking)
+                    }
+                }
+                if checking { ProgressView("Checking downloads…") }
+                Button("Check Files Again") { Task { await scan() } }.disabled(checking)
+                if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
+            } header: { Text("On this device") } footer: {
+                Text("Checks completed files and expected sizes without streaming. A server check is needed to find playlist changes.")
+            }
+            if !playlists.isEmpty {
+                Section("Downloaded playlists") {
+                    ForEach(playlists) { playlist in
+                        playlistRow(playlist)
+                    }
+                }
+            }
+            if let verified {
+                let problems = records.filter { !verified.contains($0.id) }
+                if !problems.isEmpty {
+                    Section("Still needed") {
+                        ForEach(problems) { record in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(record.metadata.title).font(.headline)
+                                if record.state == .completed {
+                                    Button("Repair Missing or Incomplete File") {
+                                        downloads.repairFile(record.id)
+                                    }
+                                } else if record.state == .failed || record.state == .paused {
+                                    if let error = record.lastError { Text(error).font(.caption) }
+                                    Button("Resume Download") { downloads.resume(record.id) }
+                                } else {
+                                    Text("Download in progress").font(.caption)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .pageTitle("Offline Files")
+        .task(id: downloads.states) { await scan() }
+    }
+
+    private func playlistRow(_ playlist: DownloadCollection) -> some View {
+        let checked = Set(playlist.itemIDs).intersection(verified ?? []).count
+        let owned = playlist.syncOwnerKey == nil || downloads.collectionOwner(playlist.serverID) == playlist.syncOwnerKey
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(playlist.title).font(.headline)
+            if verified != nil {
+                Text("\(checked) of \(Set(playlist.itemIDs).count) local files ready").font(.subheadline)
+            }
+            if let date = playlist.lastSynced, let count = playlist.lastCompleteCount {
+                Text("Last complete check \(date.formatted(date: .abbreviated, time: .shortened)) · \(count) on server").font(.caption)
+            } else { Text("Full server list has not been verified yet.").font(.caption) }
+            Toggle("Travel Mode", isOn: Binding(get: { playlist.localFilesOnly == true },
+                set: { downloads.setTravelMode(playlist.id, enabled: $0) }))
+            Text("Play this downloaded playlist using local files only.").font(.caption).foregroundStyle(.secondary)
+            if owned {
+                Button("Check Server and Repair") {
+                    Task {
+                        checking = true
+                        let start = Date()
+                        await downloads.syncPlaylistDownloads(only: playlist.id, repair: true)
+                        let date = downloads.collections.first { $0.id == playlist.id }?.lastSynced
+                        message = (date ?? .distantPast) >= start ? "Playlist checked. Missing files are queued." : "Couldn’t verify the full playlist. Check your connection and try again."
+                        await scan()
+                    }
+                }.buttonStyle(.borderless).disabled(checking)
+            } else { Text("Switch back to the original profile to repair this playlist.").font(.caption) }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func scan() async {
+        checking = true
+        defer { checking = false }
+        let completed = records.filter { $0.state == .completed }
+        let result = await Task.detached(priority: .utility) {
+            Set(completed.filter { DownloadStore.fileIsComplete($0) }.map(\.id))
+        }.value
+        if !Task.isCancelled { verified = result }
+    }
+}

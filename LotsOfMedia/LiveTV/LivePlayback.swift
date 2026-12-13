@@ -31,6 +31,7 @@ final class LivePlaybackController: ObservableObject {
     private var itemCancellables = Set<AnyCancellable>()
     private var focusObservation: AnyCancellable?
     private var lastReport = Date.distantPast
+    private var lastGuideCheck = Date.distantPast
     private var stopped = false
     private var chromeTask: Task<Void, Never>?
     private var tuneTask: Task<Void, Never>?
@@ -117,6 +118,7 @@ final class LivePlaybackController: ObservableObject {
             // The stream uses this device's identifier, so the old one must be fully stopped
             // first: a late stop would end the new stream (the server then answers 400).
             await previousEnd?.value
+            await LiveSessionGate.wait(for: api)
             do {
                 try Task.checkCancellation()
                 if resolveRoute, let route = try? await ConnectionResolver.playbackRoute(replacing: api) {
@@ -146,7 +148,7 @@ final class LivePlaybackController: ObservableObject {
                 sessionID = PlexClient.identifier
                 // The tune response's times describe the server's rolling capture, not the
                 // program, so the guide's entry wins when there is one.
-                if LiveTVStore.shared.current(on: ch.id) == nil, let a = s.airing { airing = a }
+                refreshGuideInfo()
                 let url = api.liveStreamURL(session: s, sessionID: sessionID, quality: quality, isLocal: isLocal)
                 // Plex sets up the conversion during the decision request; asking for the
                 // stream first fails with 400.
@@ -242,13 +244,15 @@ final class LivePlaybackController: ObservableObject {
             let behind = lag.isFinite && lag > 15
             if behind != isBehindLive { isBehindLive = behind }
         }
-        if let a = airing, !a.isOnAir() { refreshGuideInfo() }
+        if Date().timeIntervalSince(lastGuideCheck) >= 15 || airing?.isOnAir() == false { refreshGuideInfo() }
         if Date().timeIntervalSince(lastReport) >= 10 { report(state: player.timeControlStatus == .paused ? "paused" : "playing") }
     }
 
     private func refreshGuideInfo() {
         let store = LiveTVStore.shared
-        if let now = store.current(on: channel.id) { airing = now }
+        lastGuideCheck = Date()
+        let fallback = session?.airing
+        airing = store.current(on: channel.id) ?? (fallback?.isOnAir() == true ? fallback : nil)
         upNext = store.next(on: channel.id)
         player.currentItem?.externalMetadata = metadataItems()
     }
@@ -297,6 +301,7 @@ final class LivePlaybackController: ObservableObject {
                                       timeMs: ms, durationMs: nil, sessionID: sid, timeout: 2)
             await route.stopTranscode(sessionID: sid)
         }
+        if let ending { LiveSessionGate.register(ending, for: api) }
         self.session = nil
     }
 

@@ -17,26 +17,40 @@ struct TVPlayRequest: Identifiable {
 struct TVPlayerView: View {
     @Environment(TVSession.self) private var session
     @Environment(\.dismiss) private var dismiss
-    let request: TVPlayRequest
+    @State private var request: TVPlayRequest
+
+    init(request: TVPlayRequest) { _request = State(initialValue: request) }
 
     var body: some View {
-        if let first = request.queue.indices.contains(request.start) ? request.queue[request.start] : nil, BuiltInPlayer.handles(first),
-           TVVideoQuality.current(isRelay: session.isRelayConnection) == .original {
-            TVVLCPlayerView(request: request, session: session)
-        } else {
-            TVPlayerRepresentable(request: request, session: session) { dismiss() }
-                .ignoresSafeArea()
+        let id = request.id
+        Group {
+            if request.queue.indices.contains(request.start),
+               Self.useVLC(request.queue[request.start], relay: session.isRelayConnection) {
+                TVVLCPlayerView(request: request, session: session, handoff: { next in
+                    if request.id == id { request = next }
+                })
+            } else {
+                TVPlayerRepresentable(request: request, session: session, handoff: { next in
+                    if request.id == id { request = next }
+                }) { if request.id == id { dismiss() } }
+                    .ignoresSafeArea()
+            }
         }
+        .id(id)
+    }
+
+    static func useVLC(_ item: PlexMetadata, relay: Bool) -> Bool {
+        BuiltInPlayer.handles(item) && TVVideoQuality.current(isRelay: relay) == .original
     }
 }
 
 /// Progress reports shared by both players.
 enum TVPlaybackReporting {
     /// Reports against a given connection (the one playback started on, even if the session has moved on).
-    static func report(_ item: PlexMetadata?, state: String, timeMs: Int, sessionID: String, api: PlexServerAPI?) async {
+    static func report(_ item: PlexMetadata?, state: String, timeMs: Int, sessionID: String, api: PlexServerAPI?, isTranscoding: Bool = false) async {
         guard let item, let api, timeMs > 0 else { return }
         try? await api.timeline(ratingKey: item.ratingKey, key: item.key, state: state, timeMs: timeMs,
-                                durationMs: item.duration, sessionID: sessionID)
+                                durationMs: item.duration, sessionID: sessionID, isTranscoding: isTranscoding)
         if state == "stopped", let d = item.duration, d > 0, Double(timeMs) / Double(d) > 0.9 {
             try? await api.scrobble(item.ratingKey)
         }
@@ -51,10 +65,11 @@ enum TVPlaybackReporting {
         if duration <= 0 { try? await api.scrobble(item.ratingKey) }
     }
 
-    /// Subtitle the server should burn into a converted stream: one Apple's player can't show itself.
-    static func burnSubtitleID(for item: PlexMetadata) -> Int? {
+    /// With conversion the original file’s embedded tracks are no longer available.
+    static func burnSubtitleID(for item: PlexMetadata, converting: Bool = false) -> Int? {
         guard let sub = item.primaryPart?.selectedSubtitle else { return nil }
-        if !sub.isSidecarText, PlaybackDecider.nativeTextSubtitleCodecs.contains((sub.codec ?? "").lowercased()) { return nil }
+        if !converting, !sub.isSidecarText,
+           PlaybackDecider.nativeTextSubtitleCodecs.contains((sub.codec ?? "").lowercased()) { return nil }
         return sub.id
     }
 }
@@ -62,10 +77,11 @@ enum TVPlaybackReporting {
 private struct TVPlayerRepresentable: UIViewControllerRepresentable {
     let request: TVPlayRequest
     let session: TVSession
+    let handoff: (TVPlayRequest) -> Void
     let onFinish: () -> Void
 
     func makeCoordinator() -> TVPlaybackController {
-        TVPlaybackController(request: request, session: session, onFinish: onFinish)
+        TVPlaybackController(request: request, session: session, handoff: handoff, onFinish: onFinish)
     }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
@@ -79,7 +95,17 @@ private struct TVPlayerRepresentable: UIViewControllerRepresentable {
         let jumpToEnd = UIAction(title: "Jump to End", image: UIImage(systemName: "forward.end.fill")) { [weak coordinator = context.coordinator] _ in
             coordinator?.jumpToEnd()
         }
-        vc.transportBarCustomMenuItems = [startOver, jumpToEnd, TVSleepTimer.shared.menu()]
+        var controls: [UIMenuElement] = [startOver, jumpToEnd]
+        if request.queue.indices.contains(request.start), request.queue[request.start].isPlayableVideo {
+            controls.append(TVPictureSize.menu(for: vc) { [weak coordinator = context.coordinator] size in
+                coordinator?.rememberPictureSize(size)
+            })
+            controls.append(UIAction(title: "Playback Info", image: UIImage(systemName: "info.circle")) { [weak coordinator = context.coordinator] _ in
+                coordinator?.showPlaybackInfo()
+            })
+        }
+        controls.append(TVSleepTimer.shared.menu())
+        vc.transportBarCustomMenuItems = controls
         vc.speeds = PlaybackSpeeds.video.map { AVPlaybackSpeed(rate: $0, localizedName: TVSpeedLabel.text($0)) }
         context.coordinator.viewController = vc
         context.coordinator.start()
@@ -93,13 +119,48 @@ private struct TVPlayerRepresentable: UIViewControllerRepresentable {
     }
 }
 
+/// A watchdog retry can become unnecessary while the replacement server route is being resolved.
+enum TVPlaybackRecoveryCause {
+    case itemFailed, stalled, userRetry
+
+    func keepCurrentStream(opening: Bool, status: AVPlayer.TimeControlStatus, progressMs: Int) -> Bool {
+        guard self == .stalled, !opening else { return false }
+        return status == .paused || (status == .playing && abs(progressMs) > 500)
+    }
+}
+
 /// Loads each item (direct play when tvOS can, otherwise the server converts it), resumes,
 /// reports progress to Plex, and moves on to the next item in the queue.
 @MainActor
 final class TVPlaybackController: NSObject {
     let player = AVPlayer()
     weak var viewController: AVPlayerViewController?
+    private let pictureScope: String?
+    private var pictureKey: String?
     private var actionsShown: String?
+
+    func rememberPictureSize(_ size: TVPictureSize) { size.save(for: pictureKey) }
+
+    func showPlaybackInfo() {
+        guard let viewController, viewController.presentedViewController == nil else { return }
+        let panel = TVPlaybackInfoPanel(snapshot: { [weak self] in await self?.playbackInfo() },
+                                        close: { [weak viewController] in viewController?.dismiss(animated: true) })
+        let host = UIHostingController(rootView: panel)
+        host.modalPresentationStyle = .overFullScreen
+        host.modalTransitionStyle = .crossDissolve
+        host.view.backgroundColor = .clear
+        viewController.present(host, animated: true)
+    }
+
+    private func playbackInfo() async -> TVPlaybackInfo? {
+        guard let current, let avItem = player.currentItem else { return nil }
+        let audio = await TVPlaybackInfo.nativeAudio(avItem)
+        guard player.currentItem === avItem else { return nil }
+        return TVPlaybackInfo(item: current, player: "Apple TV player", converting: transcoding,
+                              size: avItem.presentationSize, bitrateBps: avItem.accessLog()?.events.last?.indicatedBitrate, audio: audio,
+                              serverSession: playbackAPI.map { .init(api: $0, id: sessionID, itemID: current.ratingKey) })
+    }
+
     private var queue: [PlexMetadata]
     /// The episode after this one, offered at the credits with a countdown.
     private var upNext: PlexMetadata?
@@ -113,6 +174,9 @@ final class TVPlaybackController: NSObject {
     private var recoveryAttempts = 0
     private var opening = false
     private let onFinish: () -> Void
+    private let handoff: (TVPlayRequest) -> Void
+    private let autoplay: TVAutoplay
+    private var chapterTask: Task<Void, Never>?
     private var index: Int
     private let resumeFirst: Bool
     private var current: PlexMetadata?
@@ -142,12 +206,15 @@ final class TVPlaybackController: NSObject {
     private var selectionObserver: NSObjectProtocol?
     private var awakeObservation: NSKeyValueObservation?
 
-    init(request: TVPlayRequest, session: TVSession, onFinish: @escaping () -> Void) {
+    init(request: TVPlayRequest, session: TVSession, handoff: @escaping (TVPlayRequest) -> Void, onFinish: @escaping () -> Void) {
+        self.handoff = handoff
+        autoplay = TVAutoplay.mode(scope: session.profileScope)
         queue = request.queue
         index = request.start
         resumeFirst = request.resume
         self.session = session
         playbackAPI = session.api
+        pictureScope = TVPictureSize.scope(session: session, api: session.api)
         self.onFinish = onFinish
         super.init()
         player.audiovisualBackgroundPlaybackPolicy = .pauses
@@ -175,6 +242,7 @@ final class TVPlaybackController: NSObject {
     func stop() {
         guard !stopped else { return }
         stallWatch.cancel()
+        chapterTask?.cancel()
         recoveryTask?.cancel()
         stopped = true
         player.pause()
@@ -187,7 +255,7 @@ final class TVPlaybackController: NSObject {
         if let selectionObserver { NotificationCenter.default.removeObserver(selectionObserver) }
         let finishedItem = current, time = currentMs, id = sessionID, wasTranscoding = transcoding, api = playbackAPI
         Task { [session] in
-            await TVPlaybackReporting.report(finishedItem, state: "stopped", timeMs: time, sessionID: id, api: api)
+            await TVPlaybackReporting.report(finishedItem, state: "stopped", timeMs: time, sessionID: id, api: api, isTranscoding: wasTranscoding)
             if wasTranscoding, let api { await api.stopTranscode(sessionID: id) }
             session.contentVersion += 1
         }
@@ -197,7 +265,7 @@ final class TVPlaybackController: NSObject {
         guard !stopped, player.rate != 0 else { return }
         player.pause()
         let item = current, time = currentMs, id = sessionID, api = playbackAPI
-        Task { await TVPlaybackReporting.report(item, state: "paused", timeMs: time, sessionID: id, api: api) }
+        Task { [transcoding] in await TVPlaybackReporting.report(item, state: "paused", timeMs: time, sessionID: id, api: api, isTranscoding: transcoding) }
     }
 
     private var currentMs: Int {
@@ -209,6 +277,7 @@ final class TVPlaybackController: NSObject {
     private func load(_ i: Int, resume: Bool, startAtMs: Int? = nil, compatible: Bool = false, previousAPI: PlexServerAPI? = nil) async {
         guard !stopped, let api = playbackAPI, queue.indices.contains(i) else { return onFinish() }
         stallWatch.cancel()
+        chapterTask?.cancel()
         recoveryTask?.cancel()
         recoveryTask = nil
         let id = UUID()
@@ -221,16 +290,20 @@ final class TVPlaybackController: NSObject {
             loaded = fresh.usingPlaybackVersion(of: loaded)
         }
         guard !stopped, id == loadID else { return }
-        // The remembered languages, set on the server first so a conversion uses them too.
-        let scope = TVLanguagePreference.scope(session: session)
-        languageScope = scope
-        if loaded.isPlayableVideo, let change = LanguagePreference.change(for: loaded.primaryPart, audio: TVLanguagePreference.audio(scope: scope),
-                                                  subtitle: TVLanguagePreference.subtitle(scope: scope)) {
-            loaded = await api.playbackSelection(loaded, applying: change)
+        languageScope = TVLanguagePreference.scope(session: session)
+        if loaded.isPlayableVideo {
+            loaded = await session.applyingPreferredStreams(to: loaded, api: api)
             guard !stopped, id == loadID else { return }
+        }
+        if newItem, !compatible, TVPlayerView.useVLC(loaded, relay: session.isRelayConnection) {
+            queue[i] = loaded
+            handoff(TVPlayRequest(queue: queue, start: i, resume: resume))
+            return
         }
         let item = loaded
         current = item
+        pictureKey = TVPictureSize.preferenceKey(for: item, scope: pictureScope)
+        viewController?.videoGravity = TVPictureSize.saved(for: pictureKey).nativeGravity
         requestedStartMs = startAtMs ?? (resume ? item.viewOffset : nil)
         let previousSession = sessionID, wasTranscoding = transcoding
         sessionID = UUID().uuidString
@@ -243,11 +316,12 @@ final class TVPlaybackController: NSObject {
             if !stopped, loadID == id { upNext = next }
         }
         // A subtitle Apple's player can't draw (an external file, PGS…) is burned in by the server.
-        let burn = TVPlaybackReporting.burnSubtitleID(for: item)
         let quality: StreamingQuality = item.kind == .track ? .original : (recoveryQuality ?? TVVideoQuality.current(isRelay: session.isRelayConnection))
         let isLocal = ServerDirectory.shared.server(id: api.serverID)?.connections
             .first { $0.uri == api.baseURL.absoluteString }?.local ?? session.isLocalConnection
-        let direct = !compatible && PlaybackDecider.shouldDirectPlay(item, quality: quality) && burn == nil
+        let direct = !compatible && PlaybackDecider.shouldDirectPlay(item, quality: quality)
+            && TVPlaybackReporting.burnSubtitleID(for: item) == nil
+        let burn = TVPlaybackReporting.burnSubtitleID(for: item, converting: !direct)
         let url = direct ? PlaybackDecider.directURL(api: api, item: item)
             : PlaybackDecider.transcodeURL(api: api, item: item, quality: quality, sessionID: sessionID,
                                            isLocal: isLocal, music: item.kind == .track, burnSubtitleID: burn,
@@ -268,14 +342,14 @@ final class TVPlaybackController: NSObject {
         streamOpened = false
         statusObservation = avItem.observe(\.status) { [weak self] item, _ in
             let status = item.status
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self, !self.stopped, self.loadID == id, self.player.currentItem === item else { return }
                 switch status {
                 case .readyToPlay:
                     self.streamOpened = true
                     self.trackLanguages(of: item)
                 case .failed:
-                    self.playbackFailed(item.error)
+                    self.playbackFailed(item.error, cause: .itemFailed)
                 default: break
                 }
             }
@@ -302,7 +376,7 @@ final class TVPlaybackController: NSObject {
 
         // Load markers and chapter artwork without holding up the stream.
         if item.isPlayableVideo {
-            Task {
+            chapterTask = Task {
                 var details = item
                 if details.markers.isEmpty || details.chapters.isEmpty,
                    let fresh = try? await api.metadata(item.ratingKey) {
@@ -314,7 +388,7 @@ final class TVPlaybackController: NSObject {
                 }
                 guard !details.chapters.isEmpty else { return }
                 let groups = await TVChapterMarkers.groups(for: details, api: api, session: session)
-                if player.currentItem === avItem, !groups.isEmpty { avItem.navigationMarkerGroups = groups }
+                if !Task.isCancelled, player.currentItem === avItem, !groups.isEmpty { avItem.navigationMarkerGroups = groups }
             }
         }
 
@@ -346,8 +420,12 @@ final class TVPlaybackController: NSObject {
         if let selectionObserver { NotificationCenter.default.removeObserver(selectionObserver) }
         languageBaseline = nil
         let scope = languageScope
-        Task {
-            if !transcoding { await TVLanguagePreference.apply(scope: scope, to: avItem) }
+        Task { [weak self] in
+            guard let self, !stopped, player.currentItem === avItem else { return }
+            if !transcoding, let current {
+                await TVLanguagePreference.apply(scope: scope, to: avItem, part: current.primaryPart,
+                                                 explicit: session.streamChoice(for: current))
+            }
             let baseline = await TVLanguagePreference.selection(in: avItem)
             guard !stopped, player.currentItem === avItem else { return }
             languageBaseline = baseline
@@ -378,16 +456,16 @@ final class TVPlaybackController: NSObject {
                   self.opening || self.player.timeControlStatus != .paused else { return nil }
             let time = item.currentTime().seconds
             return time.isFinite ? time : 0
-        }, stalled: { [weak self] in self?.playbackFailed(nil, stalled: true) })
+        }, stalled: { [weak self] in self?.playbackFailed(nil, cause: .stalled) })
     }
 
-    private func playbackFailed(_ error: Error?, stalled: Bool = false) {
+    private func playbackFailed(_ error: Error?, cause: TVPlaybackRecoveryCause) {
         guard !stopped, current != nil, recoveryTask == nil else { return }
         stallWatch.cancel()
         let position = opening ? requestedStartMs : currentMs
         if recoveryAttempts < 4, let oldAPI = playbackAPI {
             let cap = recoveryQuality ?? TVVideoQuality.current(isRelay: session.isRelayConnection)
-            let retryQuality = stalled || recoveryAttempts > 0 ? cap.lowerForStall : cap
+            let retryQuality = cause != .itemFailed || recoveryAttempts > 0 ? cap.lowerForStall : cap
             if transcoding && !streamOpened { avoidHEVC = true }
             let id = loadID
             recoveryAttempts += 1
@@ -395,13 +473,8 @@ final class TVPlaybackController: NSObject {
                 let route = (try? await ConnectionResolver.playbackRoute(replacing: oldAPI)) ?? oldAPI
                 guard let self, !Task.isCancelled, !self.stopped, self.loadID == id else { return }
                 self.recoveryTask = nil
-                if stalled, !self.opening, self.player.timeControlStatus == .paused, let item = self.player.currentItem {
-                    self.recoveryAttempts -= 1
-                    self.watch(item)
-                    return
-                }
-                if stalled, !self.opening, self.player.timeControlStatus == .playing,
-                   abs(self.currentMs - (position ?? 0)) > 500, let item = self.player.currentItem {
+                if cause.keepCurrentStream(opening: self.opening, status: self.player.timeControlStatus,
+                                           progressMs: self.currentMs - (position ?? 0)), let item = self.player.currentItem {
                     self.recoveryAttempts -= 1
                     self.watch(item)
                     return
@@ -421,7 +494,7 @@ final class TVPlaybackController: NSObject {
         alert.addAction(UIAlertAction(title: "Try Again", style: .default) { [weak self] _ in
             guard let self else { return }
             self.recoveryAttempts = 0
-            self.playbackFailed(nil, stalled: true)
+            self.playbackFailed(nil, cause: .userRetry)
         })
         alert.addAction(UIAlertAction(title: "Close", style: .cancel) { [weak self] _ in self?.onFinish() })
         viewController?.present(alert, animated: true)
@@ -433,17 +506,19 @@ final class TVPlaybackController: NSObject {
         lastReport = Date()
         let state = player.timeControlStatus == .paused ? "paused" : "playing"
         let time = currentMs, id = sessionID, api = playbackAPI
-        Task { await TVPlaybackReporting.report(current, state: state, timeMs: time, sessionID: id, api: api) }
+        Task { [transcoding] in await TVPlaybackReporting.report(current, state: state, timeMs: time, sessionID: id, api: api, isTranscoding: transcoding) }
     }
 
     /// The player's own contextual buttons: Up Next (with a countdown) at the credits, otherwise
     /// Skip Intro / Skip Credits while a marker is playing.
     private func updateContextualActions() {
         let ms = currentMs
-        if let current, let next = upNext, !upNextHidden, !TVSleepTimer.shared.atEndOfItem,
+        if autoplay != .off, let current, let next = upNext, !upNextHidden, !TVSleepTimer.shared.atEndOfItem,
            let trigger = TVUpNext.trigger(for: current, durationMs: current.duration ?? 0), ms >= trigger {
-            let left = upNextCountdown.secondsLeft(atMs: ms)
-            if left == 0 { return playNext() }
+            let early = autoplay.allowsEarlyAdvance(current, time: ms, duration: current.duration ?? 0)
+            if !early { upNextCountdown.reset() }
+            let left = early ? upNextCountdown.secondsLeft(atMs: ms) : 0
+            if early && left == 0 { return playNext() }
             let key = "next-\(left)"
             guard key != actionsShown else { return }
             actionsShown = key
@@ -454,7 +529,7 @@ final class TVPlaybackController: NSObject {
                     self?.actionsShown = nil
                     self?.viewController?.contextualActions = []
                 },
-                UIAction(title: next.kind == .episode ? "Next Episode in \(left)" : "Up Next in \(left)", image: UIImage(systemName: "play.fill")) { [weak self] _ in self?.playNext() },
+                UIAction(title: !early ? "Play Next Now" : (next.kind == .episode ? "Next Episode in \(left)" : "Up Next in \(left)"), image: UIImage(systemName: "play.fill")) { [weak self] _ in self?.playNext() },
             ]
             return
         }
@@ -515,10 +590,10 @@ final class TVPlaybackController: NSObject {
             return onFinish()
         }
         // Up Next goes on unless it was hidden.
-        if upNext != nil, !upNextHidden { return playNext() }
+        if autoplay != .off, upNext != nil, !upNextHidden { return playNext() }
         detachOutgoingItem()
         finishCurrent()
-        if index + 1 < queue.count, !upNextHidden {
+        if autoplay != .off, index + 1 < queue.count, !upNextHidden {
             Task { await load(index + 1, resume: false) }
         } else {
             session.contentVersion += 1

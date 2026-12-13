@@ -24,7 +24,7 @@ final class TVMusicPlayer {
     }
 
     /// The queue, saved so it comes back (paused) on the next launch with the same server.
-    struct SavedQueue: Codable { var items: [PlexMetadata]; var index: Int; var positionMs: Int; var serverID: String; var snapshotID: UUID? = nil }
+    struct SavedQueue: Codable { var items: [PlexMetadata]; var index: Int; var positionMs: Int; var serverID: String; var snapshotID: UUID? = nil; var owner: String? = nil }
     @ObservationIgnored private var pendingStartMs: Int?
     @ObservationIgnored private var lastSave = Date.distantPast
     nonisolated static var savedQueueURL: URL {
@@ -182,8 +182,21 @@ final class TVMusicPlayer {
     }
     func next() {
         guard hasNext else { return }
+        let target = index + 1 < queue.count ? index + 1 : 0
+        let ready = prepared
         finishCurrent(scrobble: false)
-        load(index + 1 < queue.count ? index + 1 : 0)
+        if let p = ready, p.index == target, queue[target].ratingKey == p.ratingKey,
+           qualityPath == NetworkMonitor.shared.pathGeneration, p.item.status != .failed,
+           let streamAPI, session?.api?.token == streamAPI.token,
+           ServerDirectory.shared.authorizes(streamAPI), player.items().contains(where: { $0 === p.item }) {
+            if player.currentItem !== p.item { player.advanceToNextItem() }
+            if player.currentItem === p.item {
+                adopt(p, play: true)
+                player.play()
+                return
+            }
+        }
+        load(target)
     }
 
     func cycleRepeat() {
@@ -232,6 +245,13 @@ final class TVMusicPlayer {
         queue.insert(contentsOf: songs, at: index + 1)
         queueEdited()
     }
+    func append(_ item: PlexMetadata, session: TVSession) {
+        guard item.kind == .track else { return }
+        if queue.isEmpty { return play([item], session: session) }
+        queue.append(item)
+        queueEdited()
+    }
+
     func previous() {
         if timeMs > 3000 || index == 0 { seek(toMs: 0) } else { finishCurrent(scrobble: false); load(index - 1) }
     }
@@ -266,7 +286,7 @@ final class TVMusicPlayer {
     func saveQueue() {
         lastSave = Date()
         guard let serverID = session?.api?.serverID, !queue.isEmpty else { return }
-        let items = queue, idx = index, position = timeMs
+        let items = queue, idx = index, position = timeMs, owner = session?.profileScope
         let keys = items.map(\.ratingKey)
         let queueChanged = keys != savedKeys
         if queueChanged { savedKeys = keys; snapshotID = UUID() }
@@ -274,7 +294,7 @@ final class TVMusicPlayer {
         Self.writer.async {
             if queueChanged {
                 let saved = SavedQueue(items: items.map { $0.trimmedForStorage() }, index: idx, positionMs: position,
-                                       serverID: serverID, snapshotID: snapshot)
+                                       serverID: serverID, snapshotID: snapshot, owner: owner)
                 if let data = try? JSONEncoder().encode(saved) { try? data.write(to: Self.savedQueueURL, options: .atomic) }
             }
             if let data = try? JSONEncoder().encode(Checkpoint(index: idx, positionMs: position, snapshotID: snapshot)) {
@@ -295,16 +315,27 @@ final class TVMusicPlayer {
         return (min(max(0, saved.index), last), saved.positionMs, saved.snapshotID == nil)
     }
 
-    func restore(session: TVSession) {
-        guard queue.isEmpty, let api = session.api,
-              let data = try? Data(contentsOf: Self.savedQueueURL),
-              let saved = try? JSONDecoder().decode(SavedQueue.self, from: data),
-              saved.serverID == api.serverID, !saved.items.isEmpty else { return }
+    func restore(session: TVSession) async {
+        guard queue.isEmpty, let api = session.api else { return }
+        let scope = session.profileScope
+        let stored: (SavedQueue, Checkpoint?)? = await withCheckedContinuation { continuation in
+            Self.writer.async {
+                guard let data = try? Data(contentsOf: Self.savedQueueURL),
+                      let saved = try? JSONDecoder().decode(SavedQueue.self, from: data),
+                      saved.serverID == api.serverID, saved.owner == scope, !saved.items.isEmpty else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let checkpoint = (try? Data(contentsOf: Self.checkpointURL)).flatMap { try? JSONDecoder().decode(Checkpoint.self, from: $0) }
+                continuation.resume(returning: (saved, checkpoint))
+            }
+        }
+        guard let (saved, checkpoint) = stored, !Task.isCancelled, queue.isEmpty,
+              session.api?.token == api.token, session.profileScope == scope else { return }
         streamAPI = api
         qualityPath = nil
         self.session = session
         queue = saved.items
-        let checkpoint = (try? Data(contentsOf: Self.checkpointURL)).flatMap { try? JSONDecoder().decode(Checkpoint.self, from: $0) }
         let plan = Self.restorePlan(saved: saved, checkpoint: checkpoint)
         index = plan.index
         timeMs = plan.positionMs
@@ -368,7 +399,7 @@ final class TVMusicPlayer {
         watch(avItem)
         statusObservation = avItem.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             guard item.status == .failed else { return }
-            DispatchQueue.main.async { self?.songFailed(item) }
+            DispatchQueue.main.async { [weak self] in self?.songFailed(item) }
         }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: avItem, queue: .main) { [weak self] note in
@@ -414,6 +445,7 @@ final class TVMusicPlayer {
     /// Lines up the next song behind the current one (a minute buffered), so it starts without a
     /// gap. Re-run when the queue or repeat changes; an unchanged next song is kept.
     private func prepareNext() {
+        guard recoveryTask == nil else { return }
         let n = naturalNext
         if let p = prepared, let n, queue[n].ratingKey == p.ratingKey { prepared?.index = n; return }
         dropPrepared()
@@ -432,7 +464,7 @@ final class TVMusicPlayer {
         // A queued song that fails is dropped; the end of this one then loads it the usual way.
         preparedObservation = avItem.observe(\.status) { [weak self] item, _ in
             guard item.status == .failed else { return }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.prepared?.item === item else { return }
                 self.dropPrepared()
             }
@@ -483,7 +515,8 @@ final class TVMusicPlayer {
         guard loadedItem === item, isPlaying, recoveryTask == nil, let api = streamAPI else { return }
         stallWatch.cancel()
         dropPrepared()
-        let position = timeMs, failedIndex = index
+        // Queue edits can move the entry while the stalled AVPlayerItem remains current.
+        let position = timeMs
         if recoveryAttempts >= 3 {
             finishCurrent(scrobble: false)
             player.pause()
@@ -508,7 +541,7 @@ final class TVMusicPlayer {
                 guard !Task.isCancelled else { return }
                 if let route = try? await ConnectionResolver.playbackRoute(replacing: api) {
                     guard let self, !Task.isCancelled, self.loadedItem === item,
-                          self.index == failedIndex, self.isPlaying else { return }
+                          self.isPlaying else { return }
                     if stalled, self.player.timeControlStatus == .playing, self.timeMs > position + 500 {
                         self.playbackMessage = nil
                         self.recoveryTask = nil
@@ -521,11 +554,11 @@ final class TVMusicPlayer {
                         self.musicBitrate = min(128, self.musicBitrate)
                     }
                     self.finishCurrent(scrobble: false)
-                    self.load(failedIndex, startAtMs: position, route: route)
+                    self.load(self.index, startAtMs: self.timeMs, route: route)
                     return
                 }
             }
-            guard let self, !Task.isCancelled, self.loadedItem === item, self.index == failedIndex else { return }
+            guard let self, !Task.isCancelled, self.loadedItem === item, self.isPlaying else { return }
             self.recoveryTask = nil
             self.recoveryAttempts = 3
             self.songFailed(item)
@@ -537,7 +570,15 @@ final class TVMusicPlayer {
         // Already playing the lined-up song (gapless)?
         let lined = prepared.flatMap { p in player.currentItem === p.item && queue.indices.contains(p.index) && queue[p.index].ratingKey == p.ratingKey ? p : nil }
         if TVSleepTimer.shared.shouldStopAtItemEnd() || !isPlaying || !canPlay {
-            if let lined { adopt(lined, play: false) } else { player.pause(); isPlaying = false }
+            if let lined { adopt(lined, play: false) } else {
+                player.pause()
+                isPlaying = false
+                index = naturalNext ?? index
+                timeMs = 0
+                durationMs = current?.duration ?? 0
+                pendingStartMs = nil
+                saveQueue()
+            }
             updateNowPlaying()
             return
         }
@@ -545,7 +586,7 @@ final class TVMusicPlayer {
         if repeatMode == .one { return load(index) }
         if index + 1 < queue.count { load(index + 1) }
         else if repeatMode == .all { load(0) }
-        else { isPlaying = false; updateNowPlaying(); saveQueue() }
+        else { timeMs = 0; pendingStartMs = nil; isPlaying = false; updateNowPlaying(); saveQueue() }
     }
 
     /// Reports go to the connection in use right now, captured before any await, so a profile or
@@ -567,8 +608,8 @@ final class TVMusicPlayer {
     private func report(_ state: String) {
         guard loadedItem != nil, let item = current, let api = streamAPI else { return }
         lastReport = Date()
-        let time = timeMs, id = sessionID
-        Task { await TVPlaybackReporting.report(item, state: state, timeMs: time, sessionID: id, api: api) }
+        let time = timeMs, id = sessionID, converted = transcoding
+        Task { await TVPlaybackReporting.report(item, state: state, timeMs: time, sessionID: id, api: api, isTranscoding: converted) }
     }
 
     private func updateNowPlaying() {

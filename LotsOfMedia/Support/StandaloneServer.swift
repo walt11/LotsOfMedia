@@ -16,7 +16,7 @@ enum StandaloneServer {
     }
     static var server: PlexServer? { serverID.flatMap { ServerDirectory.shared.server(id: $0) } }
     static var scope: String {
-        MediaPreferences.scope(user: UserDefaults.standard.string(forKey: "currentUserUUID"), server: serverID)
+        MediaPreferences.scope(user: AudioPlayer.Entry.owner(for: serverID ?? ""), server: serverID)
     }
 
     /// Last connection that answered (in the car that's usually cellular, not the

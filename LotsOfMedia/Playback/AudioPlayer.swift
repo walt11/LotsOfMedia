@@ -15,12 +15,34 @@ final class AudioPlayer {
         let id = UUID()
         let track: PlexMetadata
         let serverID: String
+        let ownerID: String?
+        let localFilesOnly: Bool
+
+        init(track: PlexMetadata, serverID: String, localFilesOnly: Bool = false) {
+            self.track = track
+            self.serverID = serverID
+            self.ownerID = Self.owner(for: serverID)
+            self.localFilesOnly = localFilesOnly
+        }
+
+        nonisolated static func owner(for serverID: String) -> String? {
+            DownloadRecord.playbackUserID(serverID: serverID, plexUserID: UserDefaults.standard.string(forKey: "currentUserUUID"))
+        }
+        var isCurrentOwner: Bool { ownerID == Self.owner(for: serverID) }
+        var scope: String { MediaPreferences.scope(user: ownerID, server: serverID) }
+        var authorizedAPI: PlexServerAPI? { isCurrentOwner ? ServerDirectory.shared.api(for: serverID) : nil }
+
         static func == (a: Entry, b: Entry) -> Bool { a.id == b.id }
     }
 
     /// What's saved between launches: queue, position, shuffle (repeat has its own key).
     struct SavedSession: Codable {
-        struct Item: Codable { var track: PlexMetadata; var serverID: String }
+        struct Item: Codable {
+            var track: PlexMetadata
+            var serverID: String
+            var ownerID: String?
+            var localFilesOnly: Bool?
+        }
         var items: [Item]
         var index: Int
         var position: Double
@@ -59,7 +81,7 @@ final class AudioPlayer {
     /// Chapters of the current track (audiobook files), loaded for long tracks.
     private(set) var chapters: [PlexChapter] = []
     /// Tracks this long are treated like audiobook parts: they resume where they were left.
-    static let resumableSeconds: Double = 20 * 60
+    nonisolated static let resumableSeconds: Double = 20 * 60
     private var originalOrder: [UUID] = []
     var playbackPlayer: AVPlayer { player }
     var hasNext: Bool { repeatMode.nextIndex(current: index, count: queue.count, naturalEnd: false) != nil }
@@ -88,6 +110,8 @@ final class AudioPlayer {
     }
 
     /// A queue player so the next song is buffered and starts without a gap.
+    // The app configures its playback category at launch. Let the player activate
+    // that session when audio starts so rapid skips never block the UI on setActive.
     @ObservationIgnored private let player = AVQueuePlayer()
     /// The AVPlayerItem for `current` (the queue player may already be on the next one).
     @ObservationIgnored private var loadedItem: AVPlayerItem?
@@ -139,7 +163,7 @@ final class AudioPlayer {
     private var usingTranscode: Bool { activeSource?.transcode == true }
     /// Sound Check: each song's gain (dB) from the server's loudness analysis, by server and rating key.
     @ObservationIgnored private var gains: [String: Double] = [:]
-    private static func gainKey(_ entry: Entry) -> String { entry.serverID + "|" + entry.track.ratingKey }
+    private static func gainKey(_ entry: Entry) -> String { entry.scope + "|" + entry.track.ratingKey }
     @ObservationIgnored private var gainRequested: Set<String> = []
     @ObservationIgnored private var absentGains: [String: Date] = [:]
     @ObservationIgnored private var triedFallback = false
@@ -246,12 +270,10 @@ final class AudioPlayer {
     /// The color is measured off the main thread (it reads every pixel of full-size artwork).
     private func updateArtworkTint() {
         guard let image = artwork else { artworkTint = nil; return }
-        Task.detached(priority: .utility) { [weak self] in
-            let color = image.averageColor
-            await MainActor.run {
-                guard let self, self.artwork === image else { return }
-                self.artworkTint = color.map { Cinema.musicTint(from: $0, brightness: 0.36) }
-            }
+        Task { [weak self] in
+            let color = await Task.detached(priority: .utility) { image.averageColor }.value
+            guard let self, self.artwork === image else { return }
+            self.artworkTint = color.map { Cinema.musicTint(from: $0, brightness: 0.36) }
         }
     }
 
@@ -275,7 +297,12 @@ final class AudioPlayer {
         guard queue.isEmpty, let data = try? Data(contentsOf: Self.sessionURL),
               let saved = try? JSONDecoder().decode(SavedSession.self, from: data),
               !saved.items.isEmpty else { return }
-        let entries = saved.items.map { Entry(track: $0.track, serverID: $0.serverID) }
+        let entries = saved.items.map { Entry(track: $0.track, serverID: $0.serverID, localFilesOnly: $0.localFilesOnly == true) }
+        // Never assign a previous user's saved queue to a new login, including legacy Jellyfin queues.
+        guard zip(entries, saved.items).allSatisfy({ entry, saved in
+            if saved.localFilesOnly == nil && !entry.serverID.hasPrefix(JellyfinBridge.idPrefix) { return true }
+            return entry.ownerID == saved.ownerID
+        }) else { return }
         queue = entries
         index = min(max(0, saved.index), entries.count - 1)
         shuffled = saved.shuffled
@@ -324,7 +351,7 @@ final class AudioPlayer {
             work = {
                 if queueChanged {
                     let positions = Dictionary(uniqueKeysWithValues: entries.enumerated().map { ($1.id, $0) })
-                    let saved = SavedSession(items: entries.map { .init(track: $0.track.trimmedForStorage(), serverID: $0.serverID) },
+                    let saved = SavedSession(items: entries.map { .init(track: $0.track.trimmedForStorage(), serverID: $0.serverID, ownerID: $0.ownerID, localFilesOnly: $0.localFilesOnly) },
                                              index: idx, position: position, shuffled: shuffle,
                                              originalOrder: order.compactMap { positions[$0] }, snapshotID: snapshot)
                     if let data = try? JSONEncoder().encode(saved) { try? data.write(to: Self.sessionURL, options: .atomic) }
@@ -353,8 +380,8 @@ final class AudioPlayer {
         play(entries: tracks.filter { $0.kind == .track }.map { Entry(track: $0, serverID: serverID) }, startAt: startAt, shuffle: shuffle)
     }
 
-    func play(downloads: [DownloadRecord], startAt: Int? = nil, shuffle: Bool = false) {
-        play(entries: downloads.filter(\.isAudio).map { Entry(track: $0.metadata, serverID: $0.serverID) }, startAt: startAt, shuffle: shuffle)
+    func play(downloads: [DownloadRecord], startAt: Int? = nil, shuffle: Bool = false, localFilesOnly: Bool = false) {
+        play(entries: downloads.filter(\.isAudio).map { Entry(track: $0.metadata, serverID: $0.serverID, localFilesOnly: localFilesOnly) }, startAt: startAt, shuffle: shuffle)
     }
 
     /// `startAt` is a song picked from a list: with shuffle on, it stays on (that song first, the
@@ -387,10 +414,11 @@ final class AudioPlayer {
 
     var upcoming: [Entry] { Array(queue.dropFirst(index + 1)) }
 
-    func playNext(_ track: PlexMetadata, serverID: String) {
+    func playNext(_ track: PlexMetadata, serverID: String, localFilesOnly: Bool = false) {
         guard track.kind == .track else { return }
-        if queue.isEmpty { play([track], serverID: serverID) }
-        else { queue.insert(Entry(track: track, serverID: serverID), at: index + 1); queueChanged() }
+        let entry = Entry(track: track, serverID: serverID, localFilesOnly: localFilesOnly)
+        if queue.isEmpty { play(entries: [entry]) }
+        else { queue.insert(entry, at: index + 1); queueChanged() }
     }
 
     func removeUpcoming(at offsets: IndexSet) {
@@ -449,7 +477,6 @@ final class AudioPlayer {
             handleItemFailure(item)
             return
         }
-        try? AVAudioSession.sharedInstance().setActive(true)
         applySoundCheck()
         if let item = loadedItem, loadedFades != nil || pendingItemPosition != nil || needsGate(for: current) {
             return startWhenReady(item, fades: loadedFades)
@@ -716,7 +743,7 @@ final class AudioPlayer {
         let key = Self.gainKey(entry), ratingKey = entry.track.ratingKey
         guard MediaPreferences.shared.musicSoundCheck, gain(for: entry) == nil, !gainRequested.contains(key),
               (absentGains[key] ?? .distantPast) < Date(),
-              let api = ServerDirectory.shared.api(for: entry.serverID) else { return }
+              !entry.localFilesOnly, let api = entry.authorizedAPI else { return }
         gainRequested.insert(key)
         Task {
             defer { gainRequested.remove(key) }
@@ -775,6 +802,13 @@ final class AudioPlayer {
         player.removeAllItems()
     }
 
+    nonisolated static func resumeStart(_ track: PlexMetadata, explicit: Double = 0) -> Double {
+        let length = Double(track.duration ?? 0) / 1000
+        guard explicit == 0, length >= resumableSeconds, let offset = track.viewOffset, offset > 0,
+              Double(offset) / 1000 < length - 30 else { return explicit }
+        return Double(offset) / 1000
+    }
+
     func skip(to newIndex: Int, startAt: Double = 0) {
         guard queue.indices.contains(newIndex) else { return }
         wantsMusicPlayback = true
@@ -795,11 +829,7 @@ final class AudioPlayer {
         let entry = queue[newIndex]
         let length = Double(entry.track.duration ?? 0) / 1000
         // A long track (an audiobook part) picks up where it was left, like a video.
-        var start = startAt
-        if start == 0, length >= Self.resumableSeconds, let offset = entry.track.viewOffset,
-           Double(offset) / 1000 < length - 30 {
-            start = Double(offset) / 1000
-        }
+        let start = Self.resumeStart(entry.track, explicit: startAt)
         if start == 0, let prepared, prepared.entry.id == entry.id, canUsePrepared(prepared),
            player.items().contains(where: { $0 === prepared.item }) {
             if player.currentItem !== prepared.item { player.advanceToNextItem() }
@@ -859,8 +889,18 @@ final class AudioPlayer {
         }
         if PlaybackSleepTimer.shared.consumeEnd(for: player) {
             wantsMusicPlayback = false
-            if let advanced, let next { adopt(advanced, at: next) }
+            cancelCrossfade()
             player.pause()
+            clearPlayerItems()
+            replaceSource(nil)
+            if let next { index = next }
+            currentTime = next == nil ? 0 : Self.resumeStart(queue[index].track)
+            pendingStart = currentTime
+            duration = Double(queue[index].track.duration ?? 0) / 1000
+            artwork = nil
+            chapters = []
+            loadArtwork()
+            updateNowPlaying()
             isPlaying = false
             saveSession()
             return
@@ -940,14 +980,15 @@ final class AudioPlayer {
     }
 
     private func source(for entry: Entry, forceTranscode: Bool, bitrate: Int? = nil) -> Source? {
+        guard entry.isCurrentOwner else { return nil }
         let track = entry.track, network = NetworkMonitor.shared
         let path = network.pathGeneration
         let sid = UUID().uuidString
         if !forceTranscode, let local = DownloadManager.shared.localFileURL(serverID: entry.serverID, ratingKey: track.ratingKey) {
             return Source(url: local, transcode: false, sessionID: sid, api: nil, path: path, bitrate: 0)
         }
-        guard network.isConnected, MediaPreferences.shared.streamAllowed(.music),
-              let api = ServerDirectory.shared.api(for: entry.serverID) else { return nil }
+        guard !entry.localFilesOnly, network.isConnected, MediaPreferences.shared.streamAllowed(.music),
+              let api = entry.authorizedAPI else { return nil }
         let quality = bitrate ?? preferredStreamingBitrate
         let native = track.primaryMedia.map { PlaybackDecider.canPlayNatively(media: $0, kind: .track) } ?? false
         if native && !forceTranscode && quality == 0, let url = PlaybackDecider.directURL(api: api, item: track) {
@@ -970,7 +1011,7 @@ final class AudioPlayer {
     private func load(useTranscode: Bool, startAt: Double = 0, bitrate: Int? = nil) {
         guard let entry = current else { return }
         guard let src = source(for: entry, forceTranscode: useTranscode, bitrate: bitrate) else {
-            if !NetworkMonitor.shared.isConnected, ServerDirectory.shared.server(id: entry.serverID) != nil {
+            if entry.isCurrentOwner, !entry.localFilesOnly, !NetworkMonitor.shared.isConnected, ServerDirectory.shared.server(id: entry.serverID) != nil {
                 beginStreamRetry(position: startAt, transcode: useTranscode, bitrate: bitrate ?? preferredStreamingBitrate)
                 return
             }
@@ -990,7 +1031,6 @@ final class AudioPlayer {
         sessionID = src.sessionID
         lastReport = .distantPast
         applySoundCheck()
-        try? AVAudioSession.sharedInstance().setActive(true)
         let (item, fades) = makeItem(src)
         startGate?.cancel(); startGate = nil
         player.pause()
@@ -1253,8 +1293,9 @@ final class AudioPlayer {
     }
 
     private func canUsePrepared(_ prepared: PreparedTrack) -> Bool {
-        guard prepared.item.status != .failed else { return false }
-        guard prepared.source.api != nil else { return true }
+        guard prepared.item.status != .failed, prepared.entry.isCurrentOwner else { return false }
+        guard let api = prepared.source.api else { return true }
+        guard ServerDirectory.shared.authorizes(api) else { return false }
         return prepared.source.path == NetworkMonitor.shared.pathGeneration && NetworkMonitor.shared.isConnected
             && MediaPreferences.shared.streamAllowed(.music)
     }
@@ -1276,6 +1317,9 @@ final class AudioPlayer {
               let next = repeatMode.nextIndex(current: index, count: queue.count, naturalEnd: true),
               next != index else { discardPreparedTrack(); return }
         let entry = queue[next]
+        // AVQueuePlayer automatically starts the queued item at zero. Let skip(to:)
+        // seek before playing when a chapter has a nonzero checkpoint.
+        guard Self.resumeStart(entry.track) == 0 else { discardPreparedTrack(); return }
         if let prepared, prepared.entry.id == entry.id, canUsePrepared(prepared) { return }
         discardPreparedTrack()
         guard !preparedFailed, player.timeControlStatus == .playing,
@@ -1311,7 +1355,7 @@ final class AudioPlayer {
         for i in upcoming { fetchGain(for: queue[i]) }
         guard !limited else { return }
         if index > 0, queue.indices.contains(index - 1) { fetchGain(for: queue[index - 1]) }
-        guard let i = upcoming.first, let api = ServerDirectory.shared.api(for: queue[i].serverID),
+        guard let i = upcoming.first, !queue[i].localFilesOnly, let api = queue[i].authorizedAPI,
               DownloadManager.shared.record(serverID: queue[i].serverID, ratingKey: queue[i].track.ratingKey) == nil,
               let url = api.imageURL(queue[i].track.posterThumb, width: 600, height: 600) else { return }
         Task { _ = await ImageLoader.shared.image(for: url) }
@@ -1325,7 +1369,7 @@ final class AudioPlayer {
             updateNowPlaying()
             return
         }
-        guard let api = ServerDirectory.shared.api(for: entry.serverID),
+        guard !entry.localFilesOnly, let api = entry.authorizedAPI,
               let url = api.imageURL(entry.track.posterThumb, width: 600, height: 600) else { return }
         let expected = entry.id
         Task {
@@ -1372,10 +1416,22 @@ final class AudioPlayer {
         let pos = Int(currentTime * 1000)
         let dur = entry.track.duration ?? Int(duration * 1000)
         let sid = sessionID
-        guard let api = ServerDirectory.shared.api(for: entry.serverID) else { return }
+        guard entry.isCurrentOwner else { return }
+        // Save local-only listening without a network request. Leave short songs
+        // unmarked until pause/stop and checkpoint long chapters during playback.
+        if entry.localFilesOnly {
+            if activeSource?.url.isFileURL == true, pos > 0,
+               (state != "playing" || duration >= Self.resumableSeconds),
+               let record = DownloadManager.shared.record(serverID: entry.serverID, ratingKey: entry.track.ratingKey) {
+                DownloadManager.shared.recordOfflineProgress(record.id, positionMs: pos, durationMs: dur, userID: entry.ownerID)
+            }
+            return
+        }
+        guard let api = activeSource?.api ?? entry.authorizedAPI, ServerDirectory.shared.authorizes(api) else { return }
         let track = entry.track
+        let transcoding = usingTranscode
         Task.detached {
-            try? await api.timeline(ratingKey: track.ratingKey, key: track.key, state: state, timeMs: pos, durationMs: dur, sessionID: sid)
+            try? await api.timeline(ratingKey: track.ratingKey, key: track.key, state: state, timeMs: pos, durationMs: dur, sessionID: sid, isTranscoding: transcoding)
         }
     }
 
@@ -1408,7 +1464,7 @@ final class AudioPlayer {
     private func loadChapters(for entry: Entry) {
         let expected = entry.id
         if !entry.track.chapters.isEmpty { chapters = entry.track.chapters; return }
-        guard let api = ServerDirectory.shared.api(for: entry.serverID) else { return }
+        guard !entry.localFilesOnly, let api = entry.authorizedAPI else { return }
         Task {
             guard let fresh = try? await api.metadata(entry.track.ratingKey), current?.id == expected else { return }
             chapters = fresh.chapters

@@ -173,9 +173,9 @@ enum TVKeepAwake {
 
     /// Holds for `owner` while `player` plays or waits to; keep the observation until the owner stops,
     /// then call `hold(false, by:)`.
-    static func follow(_ player: AVPlayer, owner: AnyObject) -> NSKeyValueObservation {
+    static func follow<Owner: AnyObject & Sendable>(_ player: AVPlayer, owner: Owner) -> NSKeyValueObservation {
         player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak owner, weak player] _, _ in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak owner, weak player] in
                 MainActor.assumeIsolated {
                     // Read now, not when observed: a late change can't hold after the owner stopped.
                     guard let owner, let player else { return }

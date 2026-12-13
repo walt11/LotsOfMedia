@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// Identifies which record/segment a URLSession task belongs to. Encoded in
 /// `taskDescription`, which the background session persists across launches.
@@ -9,20 +10,36 @@ struct SegmentTaskTag: Equatable {
     let end: Int64
     let total: Int64
     let ranged: Bool
+    var resumeKey: String?
+
+    static func fingerprint(url: URL, token: String?, mediaID: Int?, total: Int64, cellular: Bool) -> String {
+        let components = [url.absoluteString, token ?? "", mediaID.map(String.init) ?? "", String(total), String(cellular)]
+        return SHA256.hash(data: Data(components.joined(separator: "\u{1f}").utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    var resumeURL: URL? {
+        guard let resumeKey else { return nil }
+        return DownloadStore.resumeDataURL(id: recordID, index: index).appendingPathExtension(resumeKey)
+    }
 
     var expectedLength: Int64 { end - start + 1 }
 
-    var encoded: String { "\(recordID)|\(index)|\(start)|\(end)|\(total)|\(ranged ? 1 : 0)" }
+    var encoded: String { "\(recordID)|\(index)|\(start)|\(end)|\(total)|\(ranged ? 1 : 0)" + (resumeKey.map { "|" + $0 } ?? "") }
 
     init(recordID: String, index: Int, start: Int64, end: Int64, total: Int64, ranged: Bool) {
         self.recordID = recordID; self.index = index; self.start = start; self.end = end; self.total = total; self.ranged = ranged
     }
 
     init?(_ description: String?) {
-        guard let parts = description?.split(separator: "|").map(String.init), parts.count == 6,
+        guard let parts = description?.split(separator: "|").map(String.init), (6...7).contains(parts.count),
               let index = Int(parts[1]), let start = Int64(parts[2]), let end = Int64(parts[3]), let total = Int64(parts[4])
         else { return nil }
         self.init(recordID: parts[0], index: index, start: start, end: end, total: total, ranged: parts[5] == "1")
+        if parts.count == 7 {
+            guard parts[6].count == 64, parts[6].allSatisfy(\.isHexDigit) else { return nil }
+            resumeKey = parts[6]
+        }
     }
 }
 
@@ -95,10 +112,10 @@ final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate, @unch
         if let error {
             let ns = error as NSError
             var hasResume = false
-            if let data = ns.userInfo[NSURLSessionDownloadTaskResumeData] as? Data, !tag.ranged {
+            if let data = ns.userInfo[NSURLSessionDownloadTaskResumeData] as? Data, !tag.ranged, let url = tag.resumeURL {
                 DownloadStore.ensureDirectory(for: tag.recordID)
                 // Only un-ranged (single stream) tasks use resume data; see DownloadManager.
-                try? data.write(to: DownloadStore.resumeDataURL(id: tag.recordID, index: tag.index), options: .atomic)
+                try? data.write(to: url, options: .atomic)
                 hasResume = true
             }
             result = .error(error, hasResumeData: hasResume)

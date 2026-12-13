@@ -72,6 +72,10 @@ final class CarPlayTests: XCTestCase {
         for _ in 0..<60 where player.timeControlStatus != .playing { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertEqual(player.timeControlStatus, .playing)
         XCTAssertGreaterThanOrEqual(player.currentTime().seconds, 3.4, "A resumed stream should start at the saved position")
+        audio.playNext(tracks[3], serverID: serverID, localFilesOnly: true)
+        XCTAssertEqual(audio.upcoming.first?.track.ratingKey, "3")
+        XCTAssertEqual(audio.upcoming.first?.localFilesOnly, true)
+        XCTAssertEqual(audio.current?.localFilesOnly, false)
     }
 
     func testUsesSavedServerOrTheSameDefaultAsThePhone() {
@@ -107,6 +111,25 @@ final class CarPlayTests: XCTestCase {
         XCTAssertEqual(groups.map(\.letter), ["#", "A", "C", "E"])
         XCTAssertEqual(groups[1].items.map(\.ratingKey), ["2", "3"])
         XCTAssertEqual(groups[2].items.map(\.ratingKey), ["4"])
+    }
+
+    func testLetterIndexIncludesEveryItemBeyondTheOld5000Limit() throws {
+        let data = Data(#"{"MediaContainer":{"Directory":[{"title":"A","size":7000},{"title":"B","size":"12"}]}}"#.utf8)
+        let groups = try XCTUnwrap(CarPlayAlphabet.ranges(data, total: 7012))
+        XCTAssertEqual(groups.map(\.range), [0..<7000, 7000..<7012])
+        XCTAssertNil(CarPlayAlphabet.ranges(data, total: 7112), "A stale letter index falls back to complete sorted pages")
+    }
+
+    func testCappedPageWithoutTotalProbesForTheFollowingSong() async {
+        let more = await CarPlayAlphabet.hasMore(start: 5_000, displayed: 12, received: 12, total: nil, upperBound: .max) { true }
+        XCTAssertTrue(more)
+        let done = await CarPlayAlphabet.hasMore(start: 5_000, displayed: 12, received: 12, total: nil, upperBound: .max) { false }
+        XCTAssertFalse(done)
+        let atLetterBoundary = await CarPlayAlphabet.hasMore(start: 5_000, displayed: 12, received: 12, total: 7_000, upperBound: 5_012) {
+            XCTFail("The next letter must remain a separate list")
+            return true
+        }
+        XCTAssertFalse(atLetterBoundary)
     }
 
     // MARK: Radio
@@ -334,5 +357,65 @@ final class CarPlaySeekTests: XCTestCase {
         XCTAssertEqual(AudioPlayer.nowPlayingRate(.playing), 1)
         XCTAssertFalse(AudioPlayer.countsAsPlaying(.paused))
         XCTAssertEqual(AudioPlayer.nowPlayingRate(.paused), 0)
+    }
+}
+
+
+extension CarPlayTests {
+    @MainActor func testQueuedSongCannotFollowAReplacedJellyfinAccount() throws {
+        let id = JellyfinBridge.idPrefix + UUID().uuidString
+        var server = PlexServer(name: "Fixture", clientIdentifier: id, accessToken: nil, owned: true,
+                                connections: [.init(uri: "http://127.0.0.1:1", local: true, relay: false)], isManual: true)
+        server.jellyfinUserID = "first"
+        ServerDirectory.shared.upsert(server)
+        defer { ServerDirectory.shared.remove(id: id) }
+        let song = try track("1")
+        let entry = AudioPlayer.Entry(track: song, serverID: id)
+        XCTAssertTrue(entry.isCurrentOwner)
+        XCTAssertNotNil(entry.authorizedAPI)
+
+        server.jellyfinUserID = "second"
+        ServerDirectory.shared.upsert(server)
+        let current = AudioPlayer.Entry(track: song, serverID: id)
+        XCTAssertTrue(current.isCurrentOwner)
+        XCTAssertFalse(entry.isCurrentOwner)
+        XCTAssertNil(entry.authorizedAPI)
+        XCTAssertNotEqual(entry.scope, current.scope)
+    }
+
+    func testLongAudioStartsAtTheCheckpointUnlessFinishedOrExplicitlyResumed() throws {
+        let midway = try item(#"{"ratingKey":"1","type":"track","title":"Chapter","duration":3600000,"viewOffset":300000}"#)
+        let finished = try item(#"{"ratingKey":"1","type":"track","title":"Chapter","duration":3600000,"viewOffset":3598000}"#)
+        XCTAssertEqual(AudioPlayer.resumeStart(midway), 300)
+        XCTAssertEqual(AudioPlayer.resumeStart(midway, explicit: 125), 125)
+        XCTAssertEqual(AudioPlayer.resumeStart(finished), 0)
+    }
+
+    @MainActor func testQueueEditingAndSleepSurviveAVideoEngineChange() throws {
+        let requests = try (1...4).map { n in
+            VideoPlayRequest(item: try item(#"{"ratingKey":"\#(n)","type":"movie","title":"Film"}"#),
+                             serverID: "fixture", startMs: 0, localURL: nil, downloadID: nil)
+        }
+        let apple = VideoPlaybackController(request: requests[0], upNext: Array(requests.dropFirst()))
+        let builtin = BuiltInPlaybackController(request: requests[0], upNext: Array(requests.dropFirst()))
+        let players: [any VideoQueueing] = [apple, builtin]
+        for video in players {
+            video.moveUpcoming(from: IndexSet(integer: 0), to: 3)
+            video.removeUpcoming(at: IndexSet(integer: 1))
+            video.removeUpcoming(at: IndexSet(integer: 2)) // A stale UI selection.
+            XCTAssertEqual(video.upNext.map(\.item.ratingKey), ["3", "2"])
+        }
+        let timer = PlaybackSleepTimer()
+        defer { timer.cancel() }
+        timer.set(minutes: 10, player: apple.sleepTarget)
+        let original = try XCTUnwrap(timer.deadline)
+        timer.restoreDeadline(timer.detachDeadline(from: apple.sleepTarget), to: builtin.sleepTarget)
+        XCTAssertEqual(timer.deadline, original)
+        XCTAssertFalse(timer.isSet(for: apple.sleepTarget))
+        XCTAssertTrue(timer.isSet(for: builtin.sleepTarget))
+        timer.finishItem(player: builtin.sleepTarget)
+        XCTAssertFalse(timer.consumeEnd(for: apple.sleepTarget))
+        XCTAssertTrue(timer.consumeEnd(for: builtin.sleepTarget))
+        XCTAssertFalse(timer.isSet(for: builtin.sleepTarget))
     }
 }

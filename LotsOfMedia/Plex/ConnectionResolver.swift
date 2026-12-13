@@ -64,11 +64,14 @@ enum ConnectionResolver {
 
         enum Outcome { case answered(Result), failed, graceOver }
         let best: Result? = await withTaskGroup(of: Outcome.self) { group in
+            let preferred = candidates.first { $0.addedByUser == true }
             for conn in candidates {
                 group.addTask {
+                    let pinned = conn.addedByUser == true
+                    let skipID = server.isManual && !server.isJellyfin && !pinned
                     let ok = await probe(uri: conn.uri, timeout: conn.local ? 4 : 8,
-                                         expectedID: server.isManual && !server.isJellyfin ? nil : server.clientIdentifier)
-                    return ok ? .answered(Result(uri: conn.uri, rank: conn.rank)) : .failed
+                                         expectedID: skipID ? nil : server.clientIdentifier, requireID: pinned)
+                    return ok ? .answered(Result(uri: conn.uri, rank: pinned ? -1 : conn.rank)) : .failed
                 }
             }
             var best: Result?
@@ -77,8 +80,8 @@ enum ConnectionResolver {
                 switch outcome {
                 case .answered(let r):
                     if best == nil || r.rank < best!.rank { best = r }
-                    if r.rank <= 1 { group.cancelAll(); return best }  // can't beat local
-                    // A remote address works: give a better one a moment, instead of waiting for
+                    if r.rank < 0 || (preferred == nil && r.rank <= 1) { group.cancelAll(); return best }
+                    // One address works. Give a preferred one a moment, instead of waiting for
                     // every unreachable address (away from home) to time out.
                     if !graceStarted {
                         graceStarted = true
@@ -99,7 +102,7 @@ enum ConnectionResolver {
     }
 
     /// `/identity` needs no sign-in, so the token isn't sent to an address not yet known to be this server.
-    static func probe(uri: String, timeout: TimeInterval, expectedID: String?) async -> Bool {
+    static func probe(uri: String, timeout: TimeInterval, expectedID: String?, requireID: Bool = false) async -> Bool {
         if let expectedID, expectedID.hasPrefix(JellyfinBridge.idPrefix) {
             return await probeJellyfin(uri: uri, timeout: timeout, expectedID: String(expectedID.dropFirst(JellyfinBridge.idPrefix.count)))
         }
@@ -111,7 +114,7 @@ enum ConnectionResolver {
             guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return false }
             guard let expectedID else { return true }
             let container = try JSONDecoder().decode(PlexResponse.self, from: data).MediaContainer
-            return container.machineIdentifier == nil || container.machineIdentifier == expectedID
+            return container.machineIdentifier == expectedID || (!requireID && container.machineIdentifier == nil)
         } catch {
             return false
         }

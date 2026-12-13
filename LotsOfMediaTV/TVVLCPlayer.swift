@@ -32,8 +32,37 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
     @Published var speed: Float = 1 { didSet { mediaPlayer.rate = speed } }
     /// Sound later (positive) or earlier (negative) than the picture, to fix lip sync.
     @Published var audioDelayMs = 0 { didSet { mediaPlayer.currentAudioPlaybackDelay = audioDelayMs * 1000 } }
-    /// Picture size relative to fitting the screen (0.5–2).
-    @Published var zoom: CGFloat = 1 { didSet { drawable?.transform = zoom == 1 ? .identity : CGAffineTransform(scaleX: zoom, y: zoom) } }
+    private let pictureScope: String?
+    private var pictureKey: String?
+    @Published private(set) var pictureSize = TVPictureSize.fit { didSet { refreshDisplaySize() } }
+    func playbackInfo() -> TVPlaybackInfo? {
+        guard let current else { return nil }
+        let tracks = mediaPlayer.media?.tracksInformation as? [[String: Any]] ?? []
+        func track(_ type: String, id: Int32) -> [String: Any]? {
+            tracks.first { $0[VLCMediaTracksInformationType] as? String == type &&
+                ($0[VLCMediaTracksInformationId] as? NSNumber)?.int32Value == id }
+        }
+        let video = track(VLCMediaTracksInformationTypeVideo, id: mediaPlayer.currentVideoTrackIndex)
+        let audio = track(VLCMediaTracksInformationTypeAudio, id: mediaPlayer.currentAudioTrackIndex)
+        let codec = (audio?[VLCMediaTracksInformationCodec] as? NSNumber).map {
+            VLCMedia.codecName(forFourCC: $0.uint32Value, trackType: VLCMediaTracksInformationTypeAudio)
+        }
+        let channels = (audio?[VLCMediaTracksInformationAudioChannelsNumber] as? NSNumber)?.intValue
+        let videoRate = (video?[VLCMediaTracksInformationBitrate] as? NSNumber)?.doubleValue ?? 0
+        let audioRate = (audio?[VLCMediaTracksInformationBitrate] as? NSNumber)?.doubleValue ?? 0
+        let totalRate = videoRate > 0 && (audioRate > 0 || mediaPlayer.currentAudioTrackIndex < 0) ? videoRate + audioRate : nil
+        return TVPlaybackInfo(item: current, player: "VLC player", converting: recoveryQuality != nil,
+                              size: mediaPlayer.videoSize, bitrateBps: totalRate, audio: TVPlaybackInfo.audio(codec: codec, channels: channels),
+                              serverSession: playbackAPI.map { .init(api: $0, id: sessionID, itemID: current.ratingKey) })
+    }
+
+    func choosePictureSize(_ size: TVPictureSize) {
+        pictureSize = size
+        size.save(for: pictureKey)
+    }
+
+    @Published private(set) var displaySize: CGSize = .zero
+    private var measuredRaster: CGSize?
     /// Seconds left on the Up Next countdown while it's showing.
     @Published private(set) var upNextLeft: Int?
     private(set) var upNext: PlexMetadata?
@@ -57,6 +86,9 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
     private var recoveryAttempts = 0
     private var playbackRequested = false
     var onFinish: () -> Void = {}
+    var handoff: (TVPlayRequest) -> Void = { _ in }
+    private let autoplay: TVAutoplay
+    private var seekGeneration = 0
     private var markers: [PlexMarker] = []
     private var skipTarget: Int?
     private var sessionID = UUID().uuidString
@@ -68,21 +100,30 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
     private var loadID = UUID()
     /// Profile and server the language choices are remembered for.
     private var languageScope = ""
-    private var tracksApplied = false
+    private var audioChoiceApplied = false
+    private var subtitleChoiceApplied = false
+    private var sidecarsAttached = false
+    private var subtitlePlan = TVVLCSubtitlePlan(streams: [], selectedID: nil, burnedID: nil)
+    private var observedTrackCounts: (audio: Int32, subtitles: Int32)?
+    private(set) var previewItem: PlexMetadata?
+    private var previewSource: Task<ScrubPreviews?, Never>?
     private var stopped = false
     private var ending = false
 
     init(request: TVPlayRequest, session: TVSession) {
+        autoplay = TVAutoplay.mode(scope: session.profileScope)
         queue = request.queue
         index = request.start
         resumeFirst = request.resume
         self.session = session
         playbackAPI = session.api
+        pictureScope = TVPictureSize.scope(session: session, api: session.api)
         super.init()
         mediaPlayer.delegate = self
     }
 
     func start(drawable: UIView) {
+        guard !stopped else { return }
         TVMusicPlayer.shared.yieldToVideo()
         TVLiveNow.shared.stop()
         mediaPlayer.drawable = drawable
@@ -126,26 +167,33 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
         index = i
         let id = UUID()
         loadID = id
+        previewSource?.cancel()
+        previewSource = nil
         if loaded.primaryPart?.key == nil, let fresh = try? await api.metadata(loaded.ratingKey, cachedFirst: true) {
             loaded = fresh.usingPlaybackVersion(of: loaded)
         }
         guard !stopped, id == loadID else { return }
-        // The remembered languages, set on the server first so the file opens on them.
-        let scope = TVLanguagePreference.scope(session: session)
-        languageScope = scope
-        if let change = LanguagePreference.change(for: loaded.primaryPart, audio: TVLanguagePreference.audio(scope: scope),
-                                                  subtitle: TVLanguagePreference.subtitle(scope: scope)) {
-            loaded = await api.playbackSelection(loaded, applying: change)
-            guard !stopped, id == loadID else { return }
+        languageScope = TVLanguagePreference.scope(session: session)
+        loaded = await session.applyingPreferredStreams(to: loaded, api: api)
+        guard !stopped, id == loadID else { return }
+        if !recovering && !TVPlayerView.useVLC(loaded, relay: session.isRelayConnection) {
+            queue[i] = loaded
+            handoff(TVPlayRequest(queue: queue, start: i, resume: resume))
+            return
         }
         guard !recovering || playbackRequested else { return }
         let item = loaded
+        previewItem = item
         current = item
+        pictureKey = TVPictureSize.preferenceKey(for: item, scope: pictureScope)
+        pictureSize = TVPictureSize.saved(for: pictureKey)
         markers = item.markers
         durationMs = item.duration ?? 0
         timeMs = startMs ?? (resume ? (item.viewOffset ?? 0) : 0)
         sessionID = UUID().uuidString
-        audioTracks = []; subtitleTracks = []; tracksApplied = false
+        audioTracks = []; subtitleTracks = []
+        audioChoiceApplied = false; subtitleChoiceApplied = false; sidecarsAttached = false
+        observedTrackCounts = nil
         skipLabel = nil; errorMessage = nil; isBuffering = true; ending = false; lastReport = .distantPast
         lastState = ""; lastPlayerState = nil
         upNext = nil; upNextHidden = false; upNextLeft = nil; upNextCountdown.reset()
@@ -156,7 +204,9 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
             if !stopped, loadID == id { upNext = next }
         }
 
-        let burnedSubtitle = recoveryQuality == nil ? nil : TVPlaybackReporting.burnSubtitleID(for: item)
+        let burnedSubtitle = recoveryQuality == nil ? nil : TVPlaybackReporting.burnSubtitleID(for: item, converting: true)
+        subtitlePlan = TVVLCSubtitlePlan(streams: item.primaryPart?.subtitleStreams ?? [],
+                                         selectedID: item.primaryPart?.selectedSubtitle?.id, burnedID: burnedSubtitle)
         let url = recoveryQuality.map {
             PlaybackDecider.transcodeURL(api: api, item: item, quality: $0, sessionID: sessionID,
                                          isLocal: session.isLocalConnection, burnSubtitleID: burnedSubtitle,
@@ -178,40 +228,54 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
         // after a resume restarts the audio decoder mid-seek, which can leave it out of sync.
         if recoveryQuality == nil, let n = VLCTrackChoice.audioIndex(in: item) { media.addOption(":audio-track=\(n)") }
         if TVAudioOutput.passthrough { media.addOption(":spdif") }
+        measuredRaster = nil
+        displaySize = .zero
         mediaPlayer.media = media
         playbackRequested = true
         if UIApplication.shared.applicationState == .background { startOnReturn = true } else { mediaPlayer.play() }
-        stallWatch.start(position: { [weak self] in
-            guard let self, self.playbackRequested, !self.ending,
-                  UIApplication.shared.applicationState != .background else { return nil }
-            return Double(self.timeMs) / 1000
-        }, stalled: { [weak self] in self?.recoverStream() })
+        watchProgress()
         mediaPlayer.rate = speed
         mediaPlayer.currentAudioPlaybackDelay = audioDelayMs * 1000
         mediaPlayer.audio?.passthrough = TVAudioOutput.passthrough
         if TVAudioOutput.stereoOnly { mediaPlayer.audioChannel = 1 }   // VLCAudioChannelStereo
-        for s in item.primaryPart?.subtitleStreams ?? [] where s.id != burnedSubtitle {
-            if let key = s.key { mediaPlayer.addPlaybackSlave(api.url(key, query: PlexClient.queryItems(token: api.token)), type: .subtitle, enforce: false) }
-        }
         updateNowPlaying()
-        if !recovering, item.markers.isEmpty {
+        if !recovering, item.markers.isEmpty || item.chapters.isEmpty {
             Task {
                 guard let fresh = try? await api.metadata(item.ratingKey),
                       !stopped, loadID == id else { return }
+                previewItem = fresh.usingPlaybackVersion(of: item)
                 markers = fresh.markers
                 current?.markers = fresh.markers
+                current?.chapters = fresh.chapters
             }
         }
     }
 
     // MARK: Controls
 
-    func togglePlay() {
-        if playbackRequested { pausePlayback() }
-        else { playbackRequested = true; mediaPlayer.play() }
+    private func watchProgress() {
+        stallWatch.start(position: { [weak self] in
+            guard let self, self.playbackRequested, !self.ending,
+                  UIApplication.shared.applicationState != .background else { return nil }
+            return Double(self.timeMs) / 1000
+        }, stalled: { [weak self] in self?.recoverStream(stalled: true) })
     }
 
-    private func pausePlayback() { playbackRequested = false; mediaPlayer.pause() }
+    func togglePlay() {
+        if playbackRequested { pausePlayback() }
+        else { playbackRequested = true; mediaPlayer.play(); watchProgress() }
+    }
+
+    private func pausePlayback() {
+        playbackRequested = false
+        stallWatch.cancel()
+        if recoveryTask != nil {
+            recoveryTask?.cancel()
+            recoveryTask = nil
+            recoveryAttempts = max(0, recoveryAttempts - 1)
+        }
+        mediaPlayer.pause()
+    }
 
     private func closeConversion() {
         guard recoveryQuality != nil, let api = playbackAPI else { return }
@@ -219,7 +283,7 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
         Task { await api.stopTranscode(sessionID: sid) }
     }
 
-    private func recoverStream() {
+    private func recoverStream(stalled: Bool = false) {
         guard !stopped, !ending, playbackRequested, recoveryTask == nil, let oldAPI = playbackAPI else { return }
         stallWatch.cancel()
         guard recoveryAttempts < 3 else {
@@ -228,25 +292,35 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
             errorMessage = "The connection is too slow to continue."
             return
         }
-        let id = loadID, resumeAt = max(0, timeMs)
+        let id = loadID, resumeAt = max(0, timeMs), seek = seekGeneration
         recoveryAttempts += 1
         recoveryTask = Task { [weak self] in
             let route = (try? await ConnectionResolver.playbackRoute(replacing: oldAPI)) ?? oldAPI
             guard let self, !Task.isCancelled, !self.stopped, self.loadID == id else { return }
             self.recoveryTask = nil
-            guard self.playbackRequested, ServerDirectory.shared.authorizes(oldAPI) else { return }
+            guard self.playbackRequested, !self.ending else { return }
+            guard ServerDirectory.shared.authorizes(oldAPI) else { self.onFinish(); return }
+            if stalled && (seek != self.seekGeneration || abs(self.timeMs - resumeAt) > 500) {
+                self.recoveryAttempts = max(0, self.recoveryAttempts - 1)
+                self.watchProgress()
+                return
+            }
             self.closeConversion()
             self.playbackAPI = route
-            self.recoveryQuality = (self.recoveryQuality ?? .original).lowerForStall
-            await self.load(self.index, resume: false, startMs: resumeAt, recovering: true)
+            let quality = (self.recoveryQuality ?? .original).lowerForStall
+            let relay = ServerDirectory.shared.server(id: route.serverID)?.connections.first { $0.uri == route.baseURL.absoluteString }?.relay == true
+            self.recoveryQuality = relay ? .limited(quality, to: TVVideoQuality.relayQuality) : quality
+            await self.load(self.index, resume: false, startMs: max(0, self.timeMs), recovering: true)
         }
     }
     func skip(seconds: Int) {
+        seekGeneration &+= 1
         if seconds >= 0 { mediaPlayer.jumpForward(Int32(seconds)) } else { mediaPlayer.jumpBackward(Int32(-seconds)) }
     }
     func seek(toMs ms: Int) {
         guard !stopped, !ending, mediaPlayer.isSeekable else { return }
         let target = min(max(ms, 0), durationMs > 0 ? durationMs : Int(Int32.max))
+        seekGeneration &+= 1
         mediaPlayer.time = VLCTime(int: Int32(clamping: target))
         // VLC might not send another time event until a paused video resumes.
         timeMs = target
@@ -271,6 +345,7 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
         guard !stopped, !ending, errorMessage == nil, UIApplication.shared.applicationState != .background else { return }
         playbackRequested = true
         mediaPlayer.play()
+        watchProgress()
     }
 
     private func refreshSeekAvailability() {
@@ -283,6 +358,7 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
 
     /// The viewer picked this in the menu: it's also remembered for what plays next.
     func chooseAudio(_ id: Int32) {
+        audioChoiceApplied = true
         selectAudio(id)
         guard let part = current?.primaryPart, let n = audioTracks.firstIndex(where: { $0.id == id }),
               let code = VLCTrackChoice.audioLanguage(atPosition: n, in: part) else { return }
@@ -290,10 +366,12 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
     }
 
     func chooseSubtitle(_ id: Int32) {
+        subtitleChoiceApplied = true
         selectSubtitle(id)
         if id < 0 { return TVLanguagePreference.rememberSubtitle(nil, scope: languageScope) }
-        guard let part = current?.primaryPart, let n = subtitleTracks.filter({ $0.id >= 0 }).firstIndex(where: { $0.id == id }),
-              let code = VLCTrackChoice.subtitleLanguage(atPosition: n, in: part) else { return }
+        let tracks = subtitleTracks.filter { $0.id >= 0 }
+        guard tracks.count == subtitlePlan.orderedStreams.count, let n = tracks.firstIndex(where: { $0.id == id }),
+              let code = subtitlePlan.orderedStreams[n].languageCode else { return }
         TVLanguagePreference.rememberSubtitle(code, scope: languageScope)
     }
 
@@ -323,6 +401,7 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
     }
     /// VLC may pick its own tracks after loading; read them before showing a choice.
     func syncCurrentTracks() {
+        refreshTracks()
         currentAudio = mediaPlayer.currentAudioTrackIndex
         currentSubtitle = mediaPlayer.currentVideoSubTitleIndex
     }
@@ -330,6 +409,8 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
     func stop() {
         guard !stopped else { return }
         stopped = true
+        previewSource?.cancel()
+        previewSource = nil
         canSeek = false
         stallWatch.cancel()
         recoveryTask?.cancel()
@@ -361,11 +442,15 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
 
     private func stateChanged() {
         let state = mediaPlayer.state
+        if sidecarsAttached, !stopped { refreshTracks() }
         guard state != lastPlayerState else { return }
         lastPlayerState = state
         switch state {
         case .buffering, .opening: setBuffering(true)
         case .playing:
+            attachSidecarsIfNeeded()
+            refreshTracks()
+            refreshDisplaySize()
             setBuffering(false)
             if !isPlaying { isPlaying = true }
             refreshSeekAvailability()
@@ -387,12 +472,43 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
         updateNowPlaying()
     }
 
+    /// The decoder can learn the dimensions after playback starts or change them on a stream switch.
+    /// Read track metadata once per raster, and only while the viewer is using Fill.
+    private func refreshDisplaySize() {
+        guard pictureSize == .fill else { return }
+        let raster = mediaPlayer.videoSize
+        guard raster.width > 0, raster.height > 0, raster != measuredRaster, let media = mediaPlayer.media else { return }
+        var size = raster
+        let tracks = media.tracksInformation as? [[String: Any]] ?? []
+        let videoTracks = tracks.filter { $0[VLCMediaTracksInformationType] as? String == VLCMediaTracksInformationTypeVideo }
+        let selected = mediaPlayer.currentVideoTrackIndex
+        if let track = videoTracks.first(where: { ($0[VLCMediaTracksInformationId] as? NSNumber)?.int32Value == selected }) ?? videoTracks.first {
+            if let width = track[VLCMediaTracksInformationVideoWidth] as? NSNumber,
+               let height = track[VLCMediaTracksInformationVideoHeight] as? NSNumber, width.doubleValue > 0, height.doubleValue > 0 {
+                size = CGSize(width: width.doubleValue, height: height.doubleValue)
+            }
+            if let numerator = track[VLCMediaTracksInformationSourceAspectRatio] as? NSNumber,
+               let denominator = track[VLCMediaTracksInformationSourceAspectRatioDenominator] as? NSNumber,
+               numerator.doubleValue > 0, denominator.doubleValue > 0 {
+                size.width *= numerator.doubleValue / denominator.doubleValue
+            }
+            if let orientation = track[VLCMediaTracksInformationVideoOrientation] as? NSNumber,
+               orientation.uintValue >= VLCMediaOrientation.leftTop.rawValue {
+                size = CGSize(width: size.height, height: size.width)
+            }
+            measuredRaster = raster
+        }
+        if displaySize != size { displaySize = size }
+    }
+
     private func timeChanged() {
+        refreshDisplaySize()
         timeMs = Int(mediaPlayer.time.intValue)
         if let length = mediaPlayer.media?.length.intValue, length > 0, Int(length) != durationMs { durationMs = Int(length) }
         refreshSeekAvailability()
         setBuffering(false)
-        if !tracksApplied { refreshTracks() }
+        attachSidecarsIfNeeded()
+        refreshTracks()
         updateSkip()
         updateUpNext()
         report(force: false)
@@ -400,10 +516,15 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
 
     /// Counts down to the next episode from the credits (pausing pauses the countdown).
     private func updateUpNext() {
-        guard let current, upNext != nil, !upNextHidden, !TVSleepTimer.shared.atEndOfItem,
+        guard autoplay != .off, let current, upNext != nil, !upNextHidden, !TVSleepTimer.shared.atEndOfItem,
               let trigger = TVUpNext.trigger(for: current, durationMs: durationMs), timeMs >= trigger else {
             if upNextLeft != nil { upNextLeft = nil }
             upNextCountdown.reset()
+            return
+        }
+        guard autoplay.allowsEarlyAdvance(current, time: timeMs, duration: durationMs) else {
+            upNextCountdown.reset()
+            if upNextLeft != 0 { upNextLeft = 0 }
             return
         }
         let left = upNextCountdown.secondsLeft(atMs: timeMs)
@@ -414,7 +535,22 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
     /// Only publishes real changes; VLC reports the same state many times a second.
     private func setBuffering(_ value: Bool) { if isBuffering != value { isBuffering = value } }
 
+    /// Add sidecar files only after VLC has an active input. Select the requested URL directly:
+    /// a sidecar may arrive late or fail and its index cannot be inferred from the last loaded track.
+    private func attachSidecarsIfNeeded() {
+        guard !sidecarsAttached, !stopped, let api = playbackAPI else { return }
+        sidecarsAttached = true
+        for stream in subtitlePlan.sidecars {
+            guard let key = stream.key else { continue }
+            let url = api.url(key, query: PlexClient.queryItems(token: api.token))
+            mediaPlayer.addPlaybackSlave(url, type: .subtitle, enforce: subtitlePlan.selectsSidecar(stream))
+        }
+    }
+
     private func refreshTracks() {
+        let counts = (audio: mediaPlayer.numberOfAudioTracks, subtitles: mediaPlayer.numberOfSubtitlesTracks)
+        if let last = observedTrackCounts, last == counts { return }
+        observedTrackCounts = counts
         func tracks(_ names: [Any]?, _ ids: [Any]?) -> [Track] {
             zip(names ?? [], ids ?? []).compactMap { n, i in
                 guard let name = n as? String, let id = (i as? NSNumber)?.int32Value else { return nil }
@@ -427,27 +563,37 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
             .map { $0.id < 0 ? Track(id: $0.id, name: "Off") : $0 }
         currentAudio = mediaPlayer.currentAudioTrackIndex
         currentSubtitle = mediaPlayer.currentVideoSubTitleIndex
-        guard !audioTracks.isEmpty, let part = current?.primaryPart else { return }
-        tracksApplied = true
-        // Start with the audio and subtitles chosen in Plex (or on the detail page).
-        let audio = part.audioStreams
-        // Usually already open on it (see load); only switch when VLC picked another.
-        if let chosen = part.selectedAudio, let n = audio.firstIndex(where: { $0.id == chosen.id }), audioTracks.indices.contains(n),
-           audioTracks[n].id != mediaPlayer.currentAudioTrackIndex {
-            selectAudio(audioTracks[n].id)
-        }
-        // Embedded subtitles come first in VLC's list; external files are added after them.
-        let realSubs = subtitleTracks.filter { $0.id >= 0 }
-        let embedded = part.subtitleStreams.filter { $0.key == nil }
-        if let chosen = part.selectedSubtitle {
-            if let n = embedded.firstIndex(where: { $0.id == chosen.id }), realSubs.indices.contains(n) {
-                selectSubtitle(realSubs[n].id)
-            } else if chosen.key != nil, let last = realSubs.last {
-                selectSubtitle(last.id)
+        if !audioChoiceApplied, !audioTracks.isEmpty, let part = current?.primaryPart {
+            // Usually already open on it. Switch only if VLC picked another track.
+            if let chosen = part.selectedAudio, let n = part.audioStreams.firstIndex(where: { $0.id == chosen.id }),
+               audioTracks.indices.contains(n), audioTracks[n].id != currentAudio {
+                selectAudio(audioTracks[n].id)
             }
-        } else {
+            audioChoiceApplied = true
+        }
+        guard !subtitleChoiceApplied, !subtitleTracks.isEmpty, current?.primaryPart != nil else { return }
+        if let index = subtitlePlan.selectedEmbeddedIndex {
+            let tracks = subtitleTracks.filter { $0.id >= 0 }
+            guard tracks.indices.contains(index) else { return }
+            selectSubtitle(tracks[index].id)
+        } else if subtitlePlan.selectedSidecarID == nil {
             selectSubtitle(-1)
         }
+        subtitleChoiceApplied = true
+    }
+
+    func previewImage(for target: TVVLCPreviewTarget) async -> UIImage? {
+        guard let api = playbackAPI, let item = previewItem else { return nil }
+        let id = loadID
+        if let url = api.imageURL(target.chapter?.thumb, width: 320, height: 180),
+           let image = await ImageLoader.shared.image(for: url) { return image }
+        guard !Task.isCancelled, !stopped, loadID == id, item.primaryPart?.indexes != nil else { return nil }
+        // A fast scrub can visit several chapters while the BIF index is downloading. Share
+        // that one request across positions and release its cache on a new item or dismissal.
+        if previewSource == nil { previewSource = Task { await ScrubPreviews.load(api: api, item: item) } }
+        let previews = await previewSource?.value
+        guard !Task.isCancelled, !stopped, loadID == id else { return nil }
+        return await previews?.image(atMs: target.frameMs)
     }
 
     private func updateSkip() {
@@ -463,7 +609,7 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
         lastState = state
         lastReport = Date()
         let time = timeMs, id = sessionID, api = playbackAPI
-        Task { await TVPlaybackReporting.report(current, state: state, timeMs: time, sessionID: id, api: api) }
+        Task { [recoveryQuality] in await TVPlaybackReporting.report(current, state: state, timeMs: time, sessionID: id, api: api, isTranscoding: recoveryQuality != nil) }
     }
 
     private func itemEnded() {
@@ -477,11 +623,11 @@ final class TVVLCPlaybackController: NSObject, ObservableObject, VLCMediaPlayerD
             }
             return onFinish()
         }
-        if upNext != nil, !upNextHidden { return playNext() }
+        if autoplay != .off, upNext != nil, !upNextHidden { return playNext() }
         ending = true
         let finished = current, id = sessionID, api = playbackAPI, position = timeMs
         Task { await TVPlaybackReporting.reportFinished(finished, sessionID: id, api: api, fallbackMs: position) }
-        if index + 1 < queue.count, !upNextHidden {
+        if autoplay != .off, index + 1 < queue.count, !upNextHidden {
             Task { await load(index + 1, resume: false) }
         } else {
             session.contentVersion += 1
@@ -510,6 +656,7 @@ struct TVVLCPlayerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var playback: TVVLCPlaybackController
     @State private var controlsVisible = true
+    @State private var showsPlaybackInfo = false
     @State private var hideTask: Task<Void, Never>?
     @State private var choosing: TrackKind?
     @State private var scrub: ScrubSelection?
@@ -525,14 +672,17 @@ struct TVVLCPlayerView: View {
         let wasPlaying: Bool
     }
 
-    init(request: TVPlayRequest, session: TVSession) {
+    private let handoff: (TVPlayRequest) -> Void
+    init(request: TVPlayRequest, session: TVSession, handoff: @escaping (TVPlayRequest) -> Void) {
+        self.handoff = handoff
         _playback = StateObject(wrappedValue: TVVLCPlaybackController(request: request, session: session))
     }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            VLCSurface(playback: playback).ignoresSafeArea()
+            VLCSurface(playback: playback, size: playback.pictureSize, video: playback.displaySize)
+                .ignoresSafeArea()
 
             // Catches the remote while the controls are hidden.
             Color.clear
@@ -602,7 +752,8 @@ struct TVVLCPlayerView: View {
             } else if choosing == .options {
                 Button("Speed · \(TVSpeedLabel.text(playback.speed))") { open(.speed) }
                 Button("Audio Sync · \(AudioSyncLabel.text(playback.audioDelayMs))") { open(.sync) }
-                Button("Zoom · \(Int((playback.zoom * 100).rounded()))%") { open(.zoom) }
+                Button("Picture Size · \(playback.pictureSize.title)") { open(.zoom) }
+                Button("Playback Info") { showsPlaybackInfo = true }
             } else if choosing == .speed {
                 ForEach(PlaybackSpeeds.video, id: \.self) { s in
                     Button(s == playback.speed ? "✓ \(TVSpeedLabel.text(s))" : TVSpeedLabel.text(s)) { playback.speed = s }
@@ -612,9 +763,8 @@ struct TVVLCPlayerView: View {
                 Button("Sound Later (+50 ms)") { playback.audioDelayMs += 50; open(.sync) }
                 if playback.audioDelayMs != 0 { Button("Reset") { playback.audioDelayMs = 0 } }
             } else if choosing == .zoom {
-                ForEach([0.5, 0.75, 1, 1.25, 1.5, 2] as [CGFloat], id: \.self) { z in
-                    let label = "\(Int(z * 100))%"
-                    Button(abs(z - playback.zoom) < 0.01 ? "✓ \(label)" : label) { playback.zoom = z }
+                ForEach(TVPictureSize.vlcChoices, id: \.self) { size in
+                    Button(size == playback.pictureSize ? "✓ \(size.title)" : size.title) { playback.choosePictureSize(size) }
                 }
             } else if choosing == .audio {
                 ForEach(playback.audioTracks) { t in
@@ -643,6 +793,7 @@ struct TVVLCPlayerView: View {
         }
         .onAppear {
             playback.onFinish = { dismiss() }
+            playback.handoff = handoff
             showControls()
             #if DEBUG
             // Development: `-tvShowAudio` opens the Audio choice a few seconds in.
@@ -665,6 +816,16 @@ struct TVVLCPlayerView: View {
         .onChange(of: playback.upNextLeft == nil) { _, gone in
             if !gone, scrub == nil, focus != .timeline { upNextFocused = true }
         }
+        .disabled(showsPlaybackInfo)
+        .accessibilityHidden(showsPlaybackInfo)
+        .overlay {
+            if showsPlaybackInfo {
+                TVPlaybackInfoPanel(snapshot: { playback.playbackInfo() }, close: {
+                    showsPlaybackInfo = false
+                    showControls()
+                })
+            }
+        }
     }
 
     private var controls: some View {
@@ -674,7 +835,7 @@ struct TVVLCPlayerView: View {
                 if item.kind == .episode, let line = item.subtitleLine { Text(line).foregroundStyle(.secondary) }
             }
             TVPlaybackTimeline(clock: playback.clock, previewMs: scrub?.timeMs, highlighted: focus == .timeline,
-                               select: selectTimeline, adjust: adjustTimeline)
+                               item: playback.previewItem, previewImage: playback.previewImage(for:), select: selectTimeline, adjust: adjustTimeline)
                 .disabled(!playback.canSeek)
                 .focused($focus, equals: .timeline)
                 .onMoveCommand(perform: playback.canSeek ? moveOnTimeline : nil)
@@ -721,6 +882,10 @@ struct TVVLCPlayerView: View {
                     Button { hideTask?.cancel(); playback.syncCurrentTracks(); choosing = .subtitles } label: { Label("Subtitles", systemImage: "captions.bubble") }
                         .focused($focus, equals: .subtitles)
                 }
+                Button { hideTask?.cancel(); choosing = .zoom } label: {
+                    Label("Picture Size", systemImage: TVPictureSize.symbol).labelStyle(.iconOnly)
+                }
+                .accessibilityValue(playback.pictureSize.title)
                 Button { hideTask?.cancel(); choosing = .options } label: { Image(systemName: "slider.horizontal.3") }
                     .accessibilityLabel("Playback Options")
                 Button { hideTask?.cancel(); choosing = .sleep } label: {
@@ -741,7 +906,7 @@ struct TVVLCPlayerView: View {
         case .options: "Playback Options"
         case .speed: "Speed"
         case .sync: "Audio Sync · \(AudioSyncLabel.text(playback.audioDelayMs))"
-        case .zoom: "Zoom"
+        case .zoom: "Picture Size"
         default: "Subtitles"
         }
     }
@@ -815,10 +980,78 @@ struct TVVLCPlayerView: View {
 
     private func noteActivity() {
         hideTask?.cancel()
-        guard scrub == nil, focus != .timeline else { return }
+        guard scrub == nil, focus != .timeline, !showsPlaybackInfo else { return }
         hideTask = Task {
             try? await Task.sleep(for: .seconds(5))
             if !Task.isCancelled, playback.isPlaying, choosing == nil { hideControls() }
+        }
+    }
+}
+
+/// The server's chosen sidecar is registered by URL. Embedded tracks retain file order.
+struct TVVLCSubtitlePlan {
+    let sidecars: [PlexStream]
+    let orderedStreams: [PlexStream]
+    let selectedEmbeddedIndex: Int?
+    let selectedSidecarID: Int?
+
+    init(streams: [PlexStream], selectedID: Int?, burnedID: Int?) {
+        let embedded = streams.filter { $0.key == nil }
+        sidecars = streams.filter { $0.key != nil && $0.id != burnedID }
+        orderedStreams = embedded + sidecars
+        selectedEmbeddedIndex = embedded.firstIndex { $0.id == selectedID && $0.id != burnedID }
+        selectedSidecarID = sidecars.first { $0.id == selectedID }?.id
+    }
+
+    func selectsSidecar(_ stream: PlexStream) -> Bool { stream.id == selectedSidecarID }
+}
+
+/// Reuse a chapter image until the scrub crosses its boundary. In gaps or on unchaptered
+/// videos, a five-second bucket keeps server requests bounded while the viewer holds an arrow.
+struct TVVLCPreviewTarget: Hashable {
+    let chapter: PlexChapter?
+    let frameMs: Int
+
+    init?(positionMs: Int, chapters: [PlexChapter], durationMs: Int, hasIndex: Bool) {
+        let ms = max(0, positionMs)
+        if let i = chapters.lastIndex(where: { $0.startTimeOffset <= ms }) {
+            let candidate = chapters[i]
+            let next = chapters.indices.contains(i + 1) ? chapters[i + 1].startTimeOffset : durationMs
+            let end = candidate.endTimeOffset ?? next
+            if end <= candidate.startTimeOffset || ms < end || (ms == end && end == durationMs) {
+                chapter = candidate
+                let length = max(0, end - candidate.startTimeOffset)
+                frameMs = candidate.startTimeOffset + min(5_000, length / 2)
+                return
+            }
+        }
+        guard hasIndex else { return nil }
+        chapter = nil
+        frameMs = ms / 5_000 * 5_000
+    }
+}
+
+private struct TVVLCChapterPreview: View {
+    let target: TVVLCPreviewTarget
+    let load: (TVVLCPreviewTarget) async -> UIImage?
+    @State private var loaded: (target: TVVLCPreviewTarget, image: UIImage)?
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            if let loaded, loaded.target == target {
+                Image(uiImage: loaded.image).resizable().aspectRatio(contentMode: .fill)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+            }
+            if let chapter = target.chapter {
+                Text(chapter.title).font(.caption2.weight(.semibold)).lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                    .background(.black.opacity(0.75))
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .accessibilityHidden(true)
+        .task(id: target) {
+            if let image = await load(target), !Task.isCancelled { loaded = (target, image) }
         }
     }
 }
@@ -828,6 +1061,8 @@ private struct TVPlaybackTimeline: View {
     @ObservedObject var clock: TVPlaybackClock
     let previewMs: Int?
     let highlighted: Bool
+    let item: PlexMetadata?
+    let previewImage: (TVVLCPreviewTarget) async -> UIImage?
     let select: () -> Void
     let adjust: (Int) -> Void
 
@@ -835,8 +1070,21 @@ private struct TVPlaybackTimeline: View {
         let position = max(0, previewMs ?? clock.timeMs)
         let fraction = min(1, Double(position) / Double(max(1, clock.durationMs)))
         let elapsed = Fmt.clock(seconds: Double(position) / 1000)
+        let target = previewMs.flatMap { ms in item.flatMap {
+            TVVLCPreviewTarget(positionMs: ms, chapters: $0.chapters, durationMs: clock.durationMs, hasIndex: $0.primaryPart?.indexes != nil)
+        } }
         Button(action: select) {
             VStack(spacing: 4) {
+                if let target {
+                    GeometryReader { geometry in
+                        let width = min(250, geometry.size.width)
+                        TVVLCChapterPreview(target: target, load: previewImage)
+                            .id(item?.ratingKey)
+                            .frame(width: width, height: 136, alignment: .bottom)
+                            .offset(x: min(max(geometry.size.width * fraction - width / 2, 0), geometry.size.width - width))
+                    }
+                    .frame(height: 136)
+                }
                 GeometryReader { geometry in
                     let width = geometry.size.width
                     let thumbSize: CGFloat = 16
@@ -878,7 +1126,7 @@ private struct TVPlaybackTimeline: View {
         .buttonStyle(TimelineButtonStyle())
         .focusEffectDisabled()
         .accessibilityLabel("Playback Position")
-        .accessibilityValue(elapsed)
+        .accessibilityValue(Text([elapsed, target?.chapter?.title].compactMap { $0 }.joined(separator: ", ")))
         .accessibilityHint(previewMs == nil ? "Select to scrub" : "Select to jump to this position")
         .accessibilityAdjustableAction { direction in
             switch direction {
@@ -990,14 +1238,45 @@ private struct TVTimelineHoldInput: UIViewRepresentable {
     }
 }
 
-/// The view VLC draws video into.
+/// Scale only the centered video drawable. Transport controls keep their usual size and focus targets.
 private struct VLCSurface: UIViewRepresentable {
     let playback: TVVLCPlaybackController
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
-        view.backgroundColor = .black
-        DispatchQueue.main.async { playback.start(drawable: view) }
+    let size: TVPictureSize
+    let video: CGSize
+
+    func makeUIView(context: Context) -> Surface {
+        let view = Surface()
+        DispatchQueue.main.async { playback.start(drawable: view.picture) }
         return view
     }
-    func updateUIView(_ view: UIView, context: Context) {}
+
+    func updateUIView(_ view: Surface, context: Context) {
+        guard view.size != size || view.video != video else { return }
+        view.size = size
+        view.video = video
+        view.setNeedsLayout()
+    }
+
+    final class Surface: UIView {
+        let picture = UIView()
+        var size = TVPictureSize.fit
+        var video: CGSize = .zero
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .black
+            clipsToBounds = true
+            addSubview(picture)
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            picture.bounds = CGRect(origin: .zero, size: bounds.size)
+            picture.center = CGPoint(x: bounds.midX, y: bounds.midY)
+            let scale = size.scale(video: video, in: bounds.size)
+            picture.transform = CGAffineTransform(scaleX: scale, y: scale)
+        }
+    }
 }

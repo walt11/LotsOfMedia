@@ -194,7 +194,7 @@ final class MediaPreferences {
 }
 
 extension AppState {
-    var preferenceScope: String { MediaPreferences.scope(user: currentUserID, server: selectedServerID) }
+    var preferenceScope: String { MediaPreferences.scope(user: mediaOwnerID, server: selectedServerID) }
 }
 
 enum RepeatMode: String, CaseIterable, Identifiable {
@@ -209,31 +209,55 @@ enum RepeatMode: String, CaseIterable, Identifiable {
     }
 }
 
+@MainActor
+protocol PlaybackSleepTarget: AnyObject {
+    func pauseForSleep()
+}
+
+extension AVPlayer: PlaybackSleepTarget {
+    func pauseForSleep() {
+        if AudioPlayer.shared.playbackPlayer === self { AudioPlayer.shared.pause() }
+        else { pause() }
+    }
+}
+
 @MainActor @Observable
 final class PlaybackSleepTimer {
     static let shared = PlaybackSleepTimer()
     private(set) var deadline: Date?
     private(set) var atEnd = false
-    @ObservationIgnored private weak var player: AVPlayer?
+    @ObservationIgnored private weak var player: (any PlaybackSleepTarget)?
     @ObservationIgnored private var task: Task<Void, Never>?
-    func isSet(for player: AVPlayer) -> Bool { self.player === player && (deadline != nil || atEnd) }
-    func set(minutes: Int, player: AVPlayer) {
-        cancel(); self.player = player
-        deadline = Date().addingTimeInterval(Double(minutes) * 60)
+    func isSet(for player: any PlaybackSleepTarget) -> Bool { self.player === player && (deadline != nil || atEnd) }
+    func set(minutes: Int, player: any PlaybackSleepTarget) {
+        schedule(until: Date().addingTimeInterval(Double(minutes) * 60), player: player)
+    }
+    private func schedule(until date: Date, player: any PlaybackSleepTarget) {
+        cancel()
+        self.player = player
+        deadline = date
         task = Task { [weak self, weak player] in
-            do { try await Task.sleep(for: .seconds(Double(minutes) * 60)) } catch { return }
-            guard let self, let player, self.player === player else { return }
-            let music = AudioPlayer.shared
-            if music.playbackPlayer === player { music.pause() }
-            else { player.pause() }
+            do { try await Task.sleep(for: .seconds(max(0, date.timeIntervalSinceNow))) } catch { return }
+            guard let self, let player, self.player === player, self.deadline == date else { return }
+            player.pauseForSleep()
             self.cancel()
         }
     }
-    func endsWithItem(for player: AVPlayer) -> Bool { self.player === player && atEnd }
-    func finishItem(player: AVPlayer) { cancel(); self.player = player; atEnd = true }
-    func consumeEnd(for player: AVPlayer) -> Bool {
+    /// Keep a timed sleep attached to the viewing session even when its playback engine changes.
+    func detachDeadline(from player: any PlaybackSleepTarget) -> Date? {
+        guard self.player === player, let deadline else { return nil }
+        cancel()
+        return deadline
+    }
+    func restoreDeadline(_ date: Date?, to player: any PlaybackSleepTarget) {
+        guard let date, self.player == nil else { return }
+        schedule(until: date, player: player)
+    }
+    func endsWithItem(for player: any PlaybackSleepTarget) -> Bool { self.player === player && atEnd }
+    func finishItem(player: any PlaybackSleepTarget) { cancel(); self.player = player; atEnd = true }
+    func consumeEnd(for player: any PlaybackSleepTarget) -> Bool {
         guard self.player === player, atEnd else { return false }
-        player.pause(); cancel(); return true
+        player.pauseForSleep(); cancel(); return true
     }
     func cancel() { task?.cancel(); task = nil; deadline = nil; atEnd = false; player = nil }
 }

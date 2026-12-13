@@ -3,8 +3,11 @@ import UIKit
 
 /// Continue Watching and the optional pinned items from the last selected profile.
 final class ContentProvider: TVTopShelfContentProvider {
-    override func loadTopShelfContent() async -> TVTopShelfContent? {
-        guard let snapshot = TopShelfSnapshot.load(), snapshot.posterArt == true else { return nil }
+    // Keep the non-Sendable TVServices objects on the caller's executor.
+    // Only the value snapshot crosses from the background keychain read.
+    nonisolated(nonsending) override func loadTopShelfContent() async -> TVTopShelfContent? {
+        let stored = await Task.detached(priority: .userInitiated) { TopShelfSnapshot.load() }.value
+        guard !Task.isCancelled, let snapshot = stored, snapshot.posterArt == true else { return nil }
         var sections: [TVTopShelfItemCollection<TVTopShelfSectionedItem>] = []
         if !snapshot.items.isEmpty {
             let items = snapshot.items.map { entry -> TVTopShelfSectionedItem in

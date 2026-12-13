@@ -6,6 +6,9 @@ struct TVDetailView: View {
     @Environment(TVSession.self) private var session
     let item: PlexMetadata
     @State private var detail: PlexMetadata?
+    @State private var savingTracks = false
+    @State private var trackError = false
+    @State private var seasonFailed: String?
     @State private var children: [PlexMetadata] = []
     @State private var seasonKey: String?
     /// The episodes of the season with something left to watch (for Play S1 E2).
@@ -64,6 +67,7 @@ struct TVDetailView: View {
                 .overlay(LinearGradient(colors: [TVTheme.background.opacity(0.9), .clear], startPoint: .leading, endPoint: .trailing))
                 .ignoresSafeArea()
         }
+        .alert("Couldn’t save this track selection", isPresented: $trackError) { Button("OK", role: .cancel) {} }
         .task(id: session.contentVersion) { await load() }
         .fullScreenCover(item: $playing) { TVPlayerView(request: $0) }
         .fullScreenCover(isPresented: $showNowPlaying) { TVNowPlayingView() }
@@ -95,7 +99,7 @@ struct TVDetailView: View {
                 if shown.kind == .album, let artist = shown.parentTitle {
                     Text(artist).font(.title3).foregroundStyle(.secondary)
                 }
-                Text(shown.title).font(TVTheme.title(64)).lineLimit(2)
+                Text(shown.title).font(TVTheme.title(64)).lineLimit(2).minimumScaleFactor(0.75)
                 HStack(spacing: 14) {
                     let meta = shown.tvMetaLine
                     if !meta.isEmpty { Text(meta).font(.callout).foregroundStyle(.secondary) }
@@ -177,7 +181,8 @@ struct TVDetailView: View {
         }
         .buttonStyle(TVActionStyle())
         // Play/Pause on any of the buttons plays, as the main button would.
-        .onPlayPauseCommand { playPrimary() }
+        .disabled(savingTracks)
+        .onPlayPauseCommand { if !savingTracks { playPrimary() } }
     }
 
     private func playPrimary() {
@@ -193,15 +198,25 @@ struct TVDetailView: View {
     /// Your own 1–5 star rating.
     private var ratingMenu: some View {
         let stars = Int(((shown.userRating ?? 0) / 2).rounded())
+        let binary = session.api?.isJellyfin == true
         return Menu {
-            ForEach((1...5).reversed(), id: \.self) { n in
-                Button { Task { await session.rate(shown, stars: n) } } label: {
-                    Text(String(repeating: "★", count: n) + String(repeating: "☆", count: 5 - n) + (n == stars ? "  ✓" : ""))
+            if binary {
+                Button(stars == 5 ? "Like  ✓" : "Like") { Task { await session.rate(shown, stars: 5) } }
+                Button(stars == 1 ? "Dislike  ✓" : "Dislike") { Task { await session.rate(shown, stars: 1) } }
+            } else {
+                ForEach((1...5).reversed(), id: \.self) { n in
+                    Button { Task { await session.rate(shown, stars: n) } } label: {
+                        Text(String(repeating: "★", count: n) + String(repeating: "☆", count: 5 - n) + (n == stars ? "  ✓" : ""))
+                    }
                 }
             }
             if stars > 0 { Button("Clear Rating") { Task { await session.rate(shown, stars: 0) } } }
         } label: {
-            Label(stars > 0 ? String(repeating: "★", count: stars) : "Rate", systemImage: stars > 0 ? "star.fill" : "star")
+            if binary {
+                Label(stars == 5 ? "Liked" : stars == 1 ? "Disliked" : "Rate", systemImage: stars == 1 ? "hand.thumbsdown" : "hand.thumbsup")
+            } else {
+                Label(stars > 0 ? String(repeating: "★", count: stars) : "Rate", systemImage: stars > 0 ? "star.fill" : "star")
+            }
         }
     }
 
@@ -251,10 +266,17 @@ struct TVDetailView: View {
     }
 
     private func choose(_ part: PlexPart, audio: Int?, subtitle: Int?) {
+        guard !savingTracks, let api = session.api else { return }
+        let selected = shown
+        savingTracks = true
         Task {
-            guard let api = session.api else { return }
-            try? await api.selectStreams(partID: part.id, audioStreamID: audio, subtitleStreamID: subtitle)
-            if let fresh = try? await api.metadata(item.ratingKey) { detail = fresh }
+            defer { savingTracks = false }
+            do {
+                try await api.selectStreams(partID: part.id, audioStreamID: audio, subtitleStreamID: subtitle, timeout: 6)
+                guard api.serverID == session.api?.serverID, api.token == session.api?.token else { return }
+                session.setStreamChoice(for: selected, part: part, audio: audio, subtitle: subtitle)
+                detail = LanguagePreference.applying(session.streamChoice(for: selected), to: selected)
+            } catch { trackError = true }
         }
     }
 
@@ -266,15 +288,23 @@ struct TVDetailView: View {
 
     @ViewBuilder private var showContent: some View {
         if !children.isEmpty {
-            HStack(spacing: 24) {
-                ForEach(children) { season in
-                    Button { seasonKey = season.ratingKey } label: {
-                        Text(season.title).fontWeight(season.ratingKey == currentSeason?.ratingKey ? .bold : .regular)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 24) {
+                    ForEach(children) { season in
+                        Button { seasonKey = season.ratingKey } label: {
+                            Text(season.title).fontWeight(season.ratingKey == currentSeason?.ratingKey ? .bold : .regular)
+                                .minimumScaleFactor(0.8).frame(maxWidth: 1050)
+                        }
+                        .buttonStyle(TVActionStyle(selected: season.ratingKey == currentSeason?.ratingKey))
                     }
-                    .buttonStyle(TVActionStyle(selected: season.ratingKey == currentSeason?.ratingKey))
                 }
+                .padding(.vertical, 18)
             }
+            .scrollClipDisabled()
             .focusSection()
+            if let key = currentSeason?.ratingKey, seasonFailed == key {
+                Button("Retry Loading Episodes") { Task { await loadSeason(currentSeason) } }
+            }
             episodeList(currentSeason.flatMap { seasonEpisodes[$0.ratingKey] } ?? [])
                 .task(id: currentSeason?.ratingKey) { await loadSeason(currentSeason) }
         }
@@ -330,8 +360,14 @@ struct TVDetailView: View {
     /// One season's episodes, once.
     private func loadSeason(_ season: PlexMetadata?) async {
         guard let season, seasonEpisodes[season.ratingKey] == nil, let api = session.api else { return }
-        let list = ((try? await api.children(season.ratingKey)) ?? []).filter(\.isPlayableVideo)
-        seasonEpisodes[season.ratingKey] = list
+        do {
+            let list = try await api.children(season.ratingKey).filter(\.isPlayableVideo)
+            guard !Task.isCancelled, api.token == session.api?.token else { return }
+            seasonEpisodes[season.ratingKey] = list
+            if seasonFailed == season.ratingKey { seasonFailed = nil }
+        } catch {
+            if !Task.isCancelled { seasonFailed = season.ratingKey }
+        }
     }
 
     // MARK: Music
@@ -340,7 +376,7 @@ struct TVDetailView: View {
 
     private var trackList: some View {
         LazyVStack(spacing: 8) {
-            ForEach(Array(tracks.enumerated()), id: \.element.id) { i, t in
+            ForEach(Array(tracks.enumerated()), id: \.offset) { i, t in
                 Button { playQueue(tracks, start: i) } label: {
                     HStack(spacing: 24) {
                         Text(t.index.map(String.init) ?? "\(i + 1)").foregroundStyle(.secondary).frame(width: 50, alignment: .trailing)
@@ -444,12 +480,6 @@ struct TVDetailView: View {
         if let fresh = try? await api.metadata(item.ratingKey) { detail = fresh }
         defer { focusPrimaryOnce() }
         if item.kind != .show { focusPrimaryOnce() }
-        if extras.isEmpty, [.movie, .show, .season].contains(item.kind) {
-            extras = await api.extras(item.ratingKey)
-        }
-        if related.isEmpty, [.movie, .show, .album, .artist].contains(item.kind) {
-            related = await api.related(item.ratingKey).first { !$0.metadata.isEmpty }?.metadata ?? []
-        }
         switch item.kind {
         case .show:
             children = ((try? await api.children(item.ratingKey)) ?? []).filter { $0.kind == .season }
@@ -463,9 +493,17 @@ struct TVDetailView: View {
         case .collection:
             children = (try? await api.container("/library/collections/\(item.ratingKey)/children").metadata) ?? []
         case .playlist:
-            children = (try? await api.playlistItems(item.ratingKey)) ?? []
+            if let list = try? await api.playlistItems(item.ratingKey), !Task.isCancelled { children = list }
         default:
             break
+        }
+        guard !Task.isCancelled else { return }
+        focusPrimaryOnce()
+        if extras.isEmpty, [.movie, .show, .season].contains(item.kind) {
+            extras = await api.extras(item.ratingKey)
+        }
+        if related.isEmpty, [.movie, .show, .album, .artist].contains(item.kind) {
+            related = await api.related(item.ratingKey).first { !$0.metadata.isEmpty }?.metadata ?? []
         }
     }
 }

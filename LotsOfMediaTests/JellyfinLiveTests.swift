@@ -68,7 +68,7 @@ final class JellyfinLiveTests: XCTestCase {
         XCTAssertTrue(quick)
         let code = try await JellyfinAuth.startQuickConnect(info)
         XCTAssertFalse(code.code.isEmpty)
-        let approved = await JellyfinAuth.checkQuickConnect(info, code)
+        let approved = try await JellyfinAuth.checkQuickConnect(info, code)
         XCTAssertFalse(approved)
     }
 
@@ -105,7 +105,7 @@ final class JellyfinLiveTests: XCTestCase {
         let part = try unwrap(full.primaryPart)
         let sub = try unwrap(part.subtitleStreams.first, "the .srt beside the file")
         XCTAssertTrue(sub.isSidecarText)
-        let srt = String(data: try await api.subtitleFile(streamID: sub.id), encoding: .utf8) ?? ""
+        let srt = String(data: try await api.subtitleFile(streamID: sub.id, key: sub.key), encoding: .utf8) ?? ""
         XCTAssertTrue(srt.contains("Hello from a subtitle"), srt)
         XCTAssertTrue(PlaybackDecider.shouldDirectPlay(full, quality: .original))
 

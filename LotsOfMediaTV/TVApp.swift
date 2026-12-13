@@ -14,7 +14,9 @@ struct LotsOfMediaTVApp: App {
         WindowGroup {
             Group {
                 #if DEBUG
-                if ProcessInfo.processInfo.arguments.contains("-designReview") { TVDesignReviewView() } else { TVRootView() }
+                if ProcessInfo.processInfo.arguments.contains("-tvServerPickerSample") { TVAddPlexServerView() }
+                else if ProcessInfo.processInfo.arguments.contains("-designReview") { TVDesignReviewView() }
+                else { TVRootView() }
                 #else
                 TVRootView()
                 #endif
@@ -24,7 +26,8 @@ struct LotsOfMediaTVApp: App {
                 .tint(.white)
                 .task {
                     #if DEBUG
-                    if ProcessInfo.processInfo.arguments.contains("-designReview") { return }
+                    if ProcessInfo.processInfo.arguments.contains("-designReview") ||
+                        ProcessInfo.processInfo.arguments.contains("-tvServerPickerSample") { return }
                     #endif
                     await session.bootstrap()
                 }
@@ -44,13 +47,10 @@ struct TVRootView: View {
     @State private var openedLibrary: TVLibraryShortcut?
     @State private var unavailablePin = false
     @State private var showingWeatherForecast = false
-    @State private var askWhoIsWatching = false
     /// Once per launch.
-    @State private var askedWhoIsWatching = false
+    @State private var confirmedAccount: UUID?
     /// A Top Shelf link waiting on "Who's Watching?": opened once someone's picked.
     @State private var pendingLink: URL?
-    /// The profile "Who's Watching?" starts on (the PIN for a Top Shelf item's protected profile).
-    @State private var suggestedProfile: PlexHomeUser?
     private var live: LiveTVStore { .shared }
     private var music: TVMusicPlayer { .shared }
 
@@ -62,7 +62,9 @@ struct TVRootView: View {
         } else {
             TabView(selection: $tab) {
                 NavigationStack(path: $homePath) {
-                    TVHomeView(openChannel: { key in Task { await openPinnedChannel(key) } }).tvDestinations()
+                    if !hidesDashboardForProfileSelection {
+                        TVHomeView(openChannel: { key in Task { await openPinnedChannel(key) } }).tvDestinations()
+                    } else { Color.clear }
                 }
                     .tabItem { Label("Home", systemImage: "house") }.tag(Tab.home)
                 if live.isAvailable {
@@ -81,24 +83,36 @@ struct TVRootView: View {
                     .tabItem { Label("Settings", systemImage: "gearshape") }.tag(Tab.settings)
             }
             .background {
-                if !hidesDashboardForProfileSelection, let place = session.weather.place {
-                    TimelineView(.periodic(from: .now, by: 300)) { context in
-                        TVWeatherTabAccessory(place: place, conditions: session.weather.snapshot?.current(at: context.date)) {
+                if !hidesDashboardForProfileSelection {
+                    TimelineView(.everyMinute) { context in
+                        TVStatusTabAccessory(date: context.date, place: session.weather.place,
+                                             conditions: session.weather.snapshot?.conditions) {
                             showingWeatherForecast = true
                         }
                     }
                     .frame(width: 0, height: 0)
-                    // The native tab bar can rebuild its accessory slot when the selected tab changes.
+                    // The native tab bar can rebuild its accessory slots when the selected tab changes.
                     .id(tab)
                 }
             }
-            .id("\(session.selectedServerID ?? "")-\(session.user?.uuid ?? "")")
+            .id(session.profileScope)
             .opacity(hidesDashboardForProfileSelection ? 0 : 1)
             .disabled(hidesDashboardForProfileSelection)
+            .accessibilityHidden(hidesDashboardForProfileSelection)
             .overlay {
                 if hidesDashboardForProfileSelection {
-                    ProgressView("Loading profiles…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if session.profileLoadFailed {
+                        VStack(spacing: 30) {
+                            Text("Couldn’t verify your Plex profiles").font(.title2)
+                            Button("Retry") { Task { await session.loadHomeUsers() } }
+                            Button("Sign Out of Plex") { pendingLink = nil; session.signOut() }
+                        }
+                    } else if session.homeUsersLoaded {
+                        TVProfilePicker { confirmedAccount = session.accountGeneration }
+                    } else {
+                        ProgressView("Loading profiles…")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 }
             }
             .background(TVTheme.background.ignoresSafeArea())
@@ -106,34 +120,37 @@ struct TVRootView: View {
                 guard scenePhase == .active, session.weather.place != nil else { return }
                 while !Task.isCancelled {
                     await session.weather.refresh()
-                    do { try await Task.sleep(for: .seconds(15 * 60)) } catch { return }
+                    do { try await Task.sleep(for: .seconds(60)) } catch { return }
                 }
             }
             .fullScreenCover(isPresented: $showingWeatherForecast) { TVWeatherForecastView() }
-            .task(id: session.status == .connected) {
-                guard session.status == .connected, let api = session.api else { return }
+            .task(id: session.status == .connected && !hidesDashboardForProfileSelection ? session.profileScope : nil) {
+                guard !hidesDashboardForProfileSelection, session.status == .connected, let api = session.api else { return }
                 #if DEBUG
                 // Development shortcuts first, so they don't wait on the Live TV check. The sample guide
                 // loads after startup settles (connecting resets the Live TV store).
                 try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { return }
                 if ProcessInfo.processInfo.arguments.contains("-tvLiveSample"), let id = session.selectedServer?.id ?? session.selectedServerID { live.loadSample(serverID: id) }
                 await openFromLaunchArguments()
                 #endif
                 // Last session's music queue comes back paused (same server only).
-                music.restore(session: session)
+                async let restore: Void = music.restore(session: session)
                 await live.refresh(api: api)
+                await restore
             }
             .onOpenURL { url in Task { await open(url) } }
-            .onChange(of: askWhoIsWatching) { _, asking in
-                guard !asking else { return }
-                suggestedProfile = nil
+            .onChange(of: session.token == nil) { _, signedOut in
+                if signedOut { confirmedAccount = nil; pendingLink = nil }
+            }
+            .onChange(of: hidesDashboardForProfileSelection) { _, hidden in
+                guard !hidden else { return }
                 guard let url = pendingLink else { return }
                 pendingLink = nil
-                Task { await open(url, profileChosen: true) }
+                Task { await open(url) }
             }
             // Another profile: pages and players opened as the previous one would use its access.
-            .onChange(of: session.user?.uuid) { old, _ in
-                guard old != nil else { return }
+            .onChange(of: session.profileScope) { _, _ in
                 homePath = NavigationPath()
                 playRequest = nil
                 openedItem = nil
@@ -162,54 +179,25 @@ struct TVRootView: View {
             } message: {
                 Text("This item couldn't be opened. Try again or remove the pin from Home.")
             }
-            // Plex Home: who's watching, once when the app opens.
-            .fullScreenCover(isPresented: $askWhoIsWatching) { TVProfilePicker(suggested: suggestedProfile) }
-            .onChange(of: asksWhoIsWatching, initial: true) { _, shouldAsk in
-                guard shouldAsk, !askedWhoIsWatching else { return }
-                askedWhoIsWatching = true
-                askWhoIsWatching = true
-            }
         }
     }
 
     /// Top Shelf links: lotsofmedia://item/<key> opens it, lotsofmedia://play/<key> plays it. A link
     /// names its server: the app switches to it if it's another of yours, and ignores the link if not.
-    /// A link also names the profile whose Continue Watching it's from, and stands in for
-    /// "Who's Watching?": the app opens as that profile (asking only for its PIN, if it has one).
-    /// Once someone else has been picked instead (`profileChosen`), the link opens the item's page
-    /// as them (if they can see it) rather than resuming another person's progress.
-    private func open(_ url: URL, profileChosen: Bool = false) async {
+    /// A link cannot select a different household profile in place of the viewer.
+    private func open(_ url: URL) async {
         guard let link = TopShelfSnapshot.tvLink(url) else { return }
         // A Plex pin always identifies its profile. Jellyfin accounts are scoped by their server connection.
         if link.kind != nil, link.user == nil {
             guard session.servers.contains(where: { $0.id == link.server && $0.isJellyfin }) else { return }
         }
-        askedWhoIsWatching = true
+        if hidesDashboardForProfileSelection { pendingLink = url; return }
         if let wanted = link.server, wanted != session.selectedServer?.id {
             guard let server = session.servers.first(where: { $0.id == wanted }) else { return }
             await session.select(server)
         }
         for _ in 0..<20 where session.status != .connected { try? await Task.sleep(for: .milliseconds(500)) }
-        // Which profiles there are (and so whether the link's is one of them) is known once they're loaded.
-        for _ in 0..<10 where !session.homeUsersLoaded { try? await Task.sleep(for: .milliseconds(500)) }
-        if !profileChosen, let wanted = link.user {
-            switch await switchToProfile(wanted) {
-            case .switched: break
-            case .needsPIN(let profile):
-                suggestedProfile = profile
-                pendingLink = url
-                askWhoIsWatching = true
-                return
-            case .unavailable:
-                // Not a profile this account can switch to: whoever's watching says who they are.
-                if wanted != session.user?.uuid, asksWhoIsWatching {
-                    pendingLink = url
-                    askWhoIsWatching = true
-                    return
-                }
-            }
-        }
-        for _ in 0..<20 where session.status != .connected { try? await Task.sleep(for: .milliseconds(500)) }
+        guard !hidesDashboardForProfileSelection else { pendingLink = url; return }
         let otherProfile = link.user != nil && link.user != session.user?.uuid
         guard let api = session.api, link.server == nil || api.serverID == link.server else { return }
         if let kind = link.kind {
@@ -218,7 +206,9 @@ struct TVRootView: View {
             await openPin(kind, key: link.key)
             return
         }
-        guard let item = try? await api.metadata(link.key) else { return }
+        let scope = session.profileScope
+        guard let item = try? await api.metadata(link.key), !hidesDashboardForProfileSelection,
+              scope == session.profileScope, api.token == session.api?.token else { return }
         tab = .home
         openedItem = nil
         if link.action == "play" && !otherProfile {
@@ -260,28 +250,9 @@ struct TVRootView: View {
     /// Keep the presenting view neutral until profiles arrive and while the picker opens.
     /// The tab view stays mounted so startup tasks and Top Shelf links still run.
     private var hidesDashboardForProfileSelection: Bool {
-        if askWhoIsWatching { return true }
-        guard !askedWhoIsWatching, TVProfilePicker.isEnabled,
+        guard confirmedAccount != session.accountGeneration, TVProfilePicker.isEnabled,
               session.token != nil, session.selectedServer?.isJellyfin != true else { return false }
-        return !session.homeUsersLoaded || session.canSwitchUsers
-    }
-
-    private var asksWhoIsWatching: Bool { session.canSwitchUsers && TVProfilePicker.isEnabled }
-
-    private enum ProfileSwitch { case switched, needsPIN(PlexHomeUser), unavailable }
-
-    /// Becomes the Plex Home profile with this id (already being it counts), answering
-    /// "Who's Watching?". A PIN-protected profile still needs its PIN wherever "Who's Watching?"
-    /// would have asked for it.
-    private func switchToProfile(_ uuid: String) async -> ProfileSwitch {
-        let profile = session.homeUsers.first { $0.uuid == uuid }
-        if let profile, profile.isProtected, asksWhoIsWatching, profile.uuid != session.currentHomeUser?.uuid { return .needsPIN(profile) }
-        if uuid == session.user?.uuid { askWhoIsWatching = false; return .switched }
-        guard let profile else { return .unavailable }
-        if profile.isProtected { return .needsPIN(profile) }
-        askWhoIsWatching = false
-        do { try await session.switchUser(profile, pin: nil) } catch { return .unavailable }
-        return .switched
+        return !session.homeUsersLoaded || session.needsProfileChoice
     }
 
     #if DEBUG

@@ -246,3 +246,96 @@ enum LibraryCache {
                 .internationalRoamingOff].contains(e.code)
     }
 }
+
+#if os(iOS)
+/// A resumable, optional song index. Its pages and the normal browse cache share one
+/// eviction budget. A missing or evicted page is fetched again on the next Wi-Fi pass.
+struct SongCatalog: Sendable {
+    struct Page: Codable {
+        let tracks: [PlexMetadata]
+        let next: Int
+        let total: Int?
+        let finished: Bool
+    }
+
+    let serverID: String
+    let token: String?
+    let section: String
+    private let generation = LibraryCache.generation
+    private let prefix: String
+    init(api: PlexServerAPI, section: String) {
+        serverID = api.serverID
+        token = api.token
+        self.section = section
+        prefix = "songs-" + LibraryCache.key(serverID: api.serverID, token: api.token, path: section, query: []) + "-"
+    }
+
+    private func cachedPage(_ offset: Int, recent: Bool = false) -> Page? {
+        guard generation == LibraryCache.generation,
+              let data = LibraryCache.read(prefix + String(offset), maxAge: recent ? 86400 : nil),
+              let json = try? (data as NSData).decompressed(using: .lzfse),
+              let page = try? JSONDecoder().decode(Page.self, from: json as Data),
+              page.next > offset || page.finished else { return nil }
+        return page
+    }
+
+    func matches(_ query: String, limit: Int = 200) async -> [PlexMetadata] {
+        guard !query.isEmpty, limit > 0 else { return [] }
+        var matches: [PlexMetadata] = []
+        var start = 0
+        while !Task.isCancelled, let page = cachedPage(start) {
+            for item in page.tracks where LibrarySongFilter.matches(item, query: query) {
+                matches.append(item)
+                if matches.count == limit { return matches }
+            }
+            if page.finished { break }
+            start = page.next
+        }
+        return matches
+    }
+
+    func populate(api: PlexServerAPI, progress: @MainActor @Sendable (Int, Int?) -> Void) async throws {
+        guard api.serverID == serverID, api.token == token else { throw CancellationError() }
+        var start = 0, total: Int?
+        var previous: String?
+        while true {
+            try Task.checkCancellation()
+            guard generation == LibraryCache.generation, ServerDirectory.shared.authorizes(api) else { throw CancellationError() }
+            // Resume even if a previous session was interrupted. Avoid a second full page cache
+            // and repeated global search-index rewrites for this background job.
+            let page: Page
+            if let saved = cachedPage(start, recent: true), total == nil || saved.total == total {
+                page = saved
+            } else {
+                guard await MainActor.run(body: { Self.permitsIndexing }) else { throw CancellationError() }
+                let result = try await LibraryCache.$requireFresh.withValue(true) {
+                    try await api.page("/library/sections/\(section)/all", start: start, size: 300, query: [
+                        .init(name: "type", value: "10"), .init(name: "sort", value: "titleSort")
+                    ])
+                }
+                try Task.checkCancellation()
+                guard generation == LibraryCache.generation, ServerDirectory.shared.authorizes(api) else { throw CancellationError() }
+                total = result.totalSize ?? total
+                let end = start + result.metadata.count
+                guard !(result.metadata.isEmpty && start < (total ?? 0)),
+                      result.metadata.first?.ratingKey == nil || result.metadata.first?.ratingKey != previous else { throw PlexError.invalidResponse }
+                page = Page(tracks: result.metadata.filter { $0.kind == .track }.map { $0.trimmedForStorage() },
+                            next: end, total: total, finished: result.metadata.isEmpty || total.map { end >= $0 } == true)
+                let data = try JSONEncoder().encode(page)
+                let compressed = try (data as NSData).compressed(using: .lzfse)
+                LibraryCache.write(compressed as Data, key: prefix + String(start), generation: generation)
+            }
+            previous = page.tracks.first?.ratingKey
+            start = page.next
+            total = page.total ?? total
+            await progress(start, total)
+            if page.finished { return }
+        }
+    }
+
+    @MainActor static var permitsIndexing: Bool {
+        let network = NetworkMonitor.shared
+        return network.isConnected && network.usesWiFi && !network.usesCellular && !network.isConstrained && !network.isExpensive
+    }
+}
+#endif

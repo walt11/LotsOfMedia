@@ -109,6 +109,8 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
     }
 
     let id: String
+    /// A converted repair is downloaded into its own folder until verified.
+    var replacementFor: String?
     let serverID: String
     var metadata: PlexMetadata
     var quality: DownloadQuality
@@ -185,12 +187,33 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
         }
     }
 
-    mutating func updateProgress(userID: String?, positionMs: Int, durationMs: Int?) {
+    mutating func updateProgress(userID: String?, positionMs: Int, durationMs: Int?, now: Date = Date()) {
         migrateProgress()
         let watched = durationMs.map { $0 > 0 && Double(positionMs) / Double($0) > 0.9 } ?? false
         if userProgress == nil { userProgress = [:] }
         let key = ownerKey(userID)
-        userProgress?[key] = OfflineProgress(offset: watched ? 0 : positionMs, watched: watched, pending: true)
+        userProgress?[key] = OfflineProgress(offset: watched ? 0 : positionMs, watched: watched, pending: true,
+                                             watchedAt: watched ? Int(now.timeIntervalSince1970) : nil)
+    }
+
+    /// Merge only this profile's verified state. Some providers omit the date immediately after scrobbling.
+    @discardableResult
+    mutating func applyWatchState(_ item: PlexMetadata, userID: String?) -> Bool {
+        let key = ownerKey(userID)
+        let old = userProgress?[key]
+        guard old?.pending != true else { return false }
+        let watched = (item.viewCount ?? 0) > 0
+        let observedDates = [old?.watchedAt, item.lastViewedAt].compactMap { $0 }.filter { $0 > 0 }
+        let watchedAt = watched ? observedDates.max() : nil
+        guard metadata.viewOffset != item.viewOffset || metadata.viewCount != item.viewCount ||
+              metadata.lastViewedAt != watchedAt || old?.watchedAt != watchedAt ||
+              old?.watched != watched || old?.offset != (item.viewOffset ?? 0) else { return false }
+        metadata.viewOffset = item.viewOffset
+        metadata.viewCount = item.viewCount
+        metadata.lastViewedAt = watchedAt
+        if userProgress == nil { userProgress = [:] }
+        userProgress?[key] = OfflineProgress(offset: item.viewOffset ?? 0, watched: watched, pending: false, watchedAt: watchedAt)
+        return true
     }
 
     mutating func acknowledgeProgress(userID: String?, revision: UUID) {
@@ -247,8 +270,9 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
         var selected: Bool
     }
 
-    init(serverID: String, metadata: PlexMetadata, quality: DownloadQuality) {
-        self.id = DownloadRecord.makeID(serverID: serverID, ratingKey: metadata.ratingKey)
+    init(serverID: String, metadata: PlexMetadata, quality: DownloadQuality, replacing original: String? = nil) {
+        self.replacementFor = original
+        self.id = original.map { _ in "repair-" + UUID().uuidString } ?? DownloadRecord.makeID(serverID: serverID, ratingKey: metadata.ratingKey)
         self.serverID = serverID
         self.metadata = metadata
         self.quality = quality
@@ -292,6 +316,9 @@ struct DownloadCollection: Codable, Identifiable, Hashable {
     /// Delete downloads of items removed from the playlist (kept if another downloaded playlist has them).
     var removeMissing: Bool?
     var lastSynced: Date?
+    var lastCompleteCount: Int?
+    var localFilesOnly: Bool?
+    var syncOwnerKey: String?
     var keepsUpdated: Bool { downloadsNewItems || removeMissing == true }
 }
 
@@ -321,4 +348,5 @@ struct OfflineProgress: Codable, Hashable {
     var offset: Int
     var watched: Bool
     var pending: Bool
+    var watchedAt: Int?
 }

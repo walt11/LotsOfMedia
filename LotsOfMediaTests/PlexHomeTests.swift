@@ -59,14 +59,14 @@ final class PagingRegressionTests: XCTestCase {
         XCTAssertEqual(starts, Array(stride(from: 0, through: 1200, by: 100)))
     }
 
-    func testPlaylistWithoutTotalStopsAtShortPage() async throws {
+    func testPlaylistWithoutTotalProbesPastShortPage() async throws {
         var starts: [Int] = []
         let items = try await PlexServerAPI.collectPages(size: 2) { start, _ in
             starts.append(start)
-            return try self.page(start: start, count: start == 0 ? 2 : 1, total: nil)
+            return try self.page(start: start, count: start == 0 ? 2 : (start == 2 ? 1 : 0), total: nil)
         }
         XCTAssertEqual(items.count, 3)
-        XCTAssertEqual(starts, [0, 2])
+        XCTAssertEqual(starts, [0, 2, 3])
     }
 
     func testPrematureEmptyPlaylistPageIsAnError() async {
@@ -333,5 +333,42 @@ final class HolidayTests: XCTestCase {
         XCTAssertFalse(Holiday.christmas.matches(item("The Shelf")))
         XCTAssertTrue(Holiday.stPatricks.matches(item("St. Patrick's Day")))
         XCTAssertTrue(Holiday.newYear.matches(item("New Year's Eve")))
+    }
+}
+
+
+extension PagingRegressionTests {
+    func testShortServerPagesNeverDropDownloadedSongs() async throws {
+        for advertisesFirstCount in [true, false] {
+            let items = try await PlexServerAPI.collectPages { start, _ in
+                try self.page(start: start, count: min(100, 250 - start), total: advertisesFirstCount && start == 0 ? 250 : nil)
+            }
+            XCTAssertEqual(items.count, 250)
+            var c = DownloadCollection(id: "s_mix", serverID: "s", ratingKey: "mix", title: "Mix", thumb: nil,
+                                       playlistType: "audio", itemIDs: (0..<250).map { "s_\($0)" })
+            c.removeMissing = true
+            XCTAssertTrue(PlaylistSyncPlan.make(collection: c, serverKeys: items.map(\.ratingKey), usedElsewhere: []).toRemove.isEmpty)
+        }
+    }
+
+    func testRepeatedPagesAndInconsistentTotalsFailClosed() async throws {
+        for repeats in [true, false] {
+            do {
+                _ = try await PlexServerAPI.collectPages { start, _ in
+                    try self.page(start: repeats ? 0 : start, count: 1, total: start == 0 ? 4 : (repeats ? 4 : 2))
+                }
+                XCTFail("Ambiguous membership cannot be used to delete downloads.")
+            } catch PlexError.invalidResponse {}
+        }
+    }
+
+    @MainActor func testRetuneWaitsForAllPreviousControllersOnSameServer() async {
+        let api = PlexServerAPI(baseURL: URL(string: "https://example.invalid")!, token: nil, serverID: "srv")
+        var stopped = 0
+        for delay in [20, 10] {
+            LiveSessionGate.register(Task { try? await Task.sleep(for: .milliseconds(delay)); stopped += 1 }, for: api)
+        }
+        await LiveSessionGate.wait(for: api)
+        XCTAssertEqual(stopped, 2)
     }
 }

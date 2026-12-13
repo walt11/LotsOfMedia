@@ -224,8 +224,10 @@ final class TVWeatherStore {
         guard var next = cache, requestID == nil else { return }
         let now = Date()
         if !force {
-            if let lastAttempt, now.timeIntervalSince(lastAttempt) < 15 * 60 { return }
-            if let snapshot = next.snapshot, now.timeIntervalSince(snapshot.fetchedAt) < 30 * 60 { return }
+            if let snapshot = next.snapshot, snapshot.current(at: now) != nil,
+               now.timeIntervalSince(snapshot.fetchedAt) < 30 * 60 { return }
+            let expired = next.snapshot?.conditions.map { $0.validUntil <= now } ?? false
+            if let lastAttempt, now.timeIntervalSince(lastAttempt) < (expired ? 60 : 15 * 60) { return }
         }
         let id = UUID()
         requestID = id
@@ -254,6 +256,9 @@ final class TVWeatherStore {
                 fresh = NWSWeatherClient.Snapshot(fetchedAt: fresh.fetchedAt, conditions: fresh.conditions,
                                                   periods: previous.upcoming(at: now))
             }
+            if fresh.conditions == nil, let previous = usableSnapshot(at: now)?.conditions {
+                fresh = NWSWeatherClient.Snapshot(fetchedAt: fresh.fetchedAt, conditions: previous, periods: fresh.periods)
+            }
             next.snapshot = fresh
             cache = next
             persist()
@@ -272,54 +277,105 @@ final class TVWeatherStore {
     }
 }
 
-/// Connects the SwiftUI dashboard to the native tvOS tab bar's trailing accessory slot.
-struct TVWeatherTabAccessory: UIViewRepresentable {
-    let place: TVWeatherPlace
+/// Connects the dashboard's clock and weather button to the native tvOS tab bar.
+struct TVStatusTabAccessory: UIViewRepresentable {
+    let date: Date
+    let place: TVWeatherPlace?
     let conditions: NWSWeatherClient.Conditions?
-    let open: () -> Void
+    let openWeather: () -> Void
 
     func makeUIView(context: Context) -> Mount { Mount() }
 
     func updateUIView(_ view: Mount, context: Context) {
-        view.open = open
-        var config = UIButton.Configuration.gray()
-        config.cornerStyle = .capsule
-        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 15, bottom: 6, trailing: 15)
-        config.image = UIImage(systemName: weatherSymbol(conditions?.summary ?? "", daylight: conditions?.isDaytime ?? true))
-        config.imagePadding = 9
-        config.title = conditions?.degrees ?? String(localized: "Weather")
-        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-            var attributes = attributes
-            attributes.font = .monospacedDigitSystemFont(ofSize: 25, weight: .semibold)
-            return attributes
-        }
-        view.button.configuration = config
-        view.button.accessibilityLabel = [place.name, conditions?.degrees, conditions?.summary].compactMap { $0 }.joined(separator: ", ")
+        view.updateClock(at: date)
+        view.updateWeather(place: place, conditions: conditions)
+        view.openWeather = openWeather
         view.attach()
     }
 
     static func dismantleUIView(_ view: Mount, coordinator: ()) {
-        view.open = nil
-        view.button.removeFromSuperview()
+        view.openWeather = nil
+        view.detach()
     }
 
     final class Mount: UIView {
-        let button = UIButton(type: .system)
-        var open: (() -> Void)?
+        var openWeather: (() -> Void)?
+
+        private let button = UIButton(type: .system)
+        private let clock = UIStackView()
+        private let timeLabel = UILabel()
+        private let dateLabel = UILabel()
+        private var weatherIcon: String?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
+
+            var config = UIButton.Configuration.gray()
+            config.cornerStyle = .capsule
+            config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 15, bottom: 6, trailing: 15)
+            config.imagePadding = 9
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+                var attributes = attributes
+                attributes.font = .monospacedDigitSystemFont(ofSize: 25, weight: .semibold)
+                return attributes
+            }
+            button.configuration = config
             button.accessibilityIdentifier = "tab-weather"
             button.accessibilityHint = String(localized: "Opens the weather forecast")
-            button.addAction(UIAction { [weak self] _ in self?.open?() }, for: .primaryActionTriggered)
+            button.addAction(UIAction { [weak self] _ in self?.openWeather?() }, for: .primaryActionTriggered)
+
+            timeLabel.font = .monospacedDigitSystemFont(ofSize: 22, weight: .semibold)
+            timeLabel.textColor = .label
+            dateLabel.font = .systemFont(ofSize: 16, weight: .medium)
+            dateLabel.textColor = .secondaryLabel
+            for label in [timeLabel, dateLabel] {
+                label.textAlignment = .center
+                label.adjustsFontSizeToFitWidth = true
+                label.minimumScaleFactor = 0.8
+                clock.addArrangedSubview(label)
+            }
+            clock.axis = .vertical
+            clock.spacing = 1
+            clock.isLayoutMarginsRelativeArrangement = true
+            clock.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
+            clock.backgroundColor = UIColor.white.withAlphaComponent(0.10)
+            clock.layer.cornerCurve = .continuous
+            clock.layer.cornerRadius = 20
+            clock.isAccessibilityElement = true
+            clock.accessibilityTraits = .staticText
+            clock.accessibilityIdentifier = "tab-clock"
         }
 
         required init?(coder: NSCoder) { nil }
 
+        func updateClock(at date: Date) {
+            let format = Date.FormatStyle(locale: .autoupdatingCurrent, calendar: .autoupdatingCurrent,
+                                          timeZone: .autoupdatingCurrent)
+            timeLabel.text = date.formatted(format.hour().minute())
+            dateLabel.text = date.formatted(format.weekday(.abbreviated).month(.abbreviated).day())
+            clock.accessibilityLabel = date.formatted(format.weekday(.wide).month(.wide).day().hour().minute())
+        }
+
+        func updateWeather(place: TVWeatherPlace?, conditions: NWSWeatherClient.Conditions?) {
+            button.isHidden = place == nil
+            guard let place else { return }
+            let icon = weatherSymbol(conditions?.summary ?? "", daylight: conditions?.isDaytime ?? true)
+            let title = conditions.map { reading in
+                (reading.validUntil <= Date() ? "Last " : reading.isForecast ? "Est. " : "") + reading.degrees
+            } ?? String(localized: "Weather")
+            if var config = button.configuration, config.title != title || weatherIcon != icon {
+                config.title = title
+                config.image = UIImage(systemName: icon)
+                button.configuration = config
+                weatherIcon = icon
+            }
+            button.accessibilityLabel = [place.name, conditions?.degrees, conditions?.summary].compactMap { $0 }.joined(separator: ", ")
+        }
+
         override func didMoveToWindow() {
             super.didMoveToWindow()
             if window == nil {
-                button.removeFromSuperview()
+                detach()
             } else {
                 attach()
                 // SwiftUI can attach the background before UIKit finishes laying out the tab bar.
@@ -328,17 +384,34 @@ struct TVWeatherTabAccessory: UIViewRepresentable {
         }
 
         func attach() {
-            guard open != nil, let window, let bar = tabBar(in: window) else { return }
-            let slot = bar.trailingAccessoryView
-            guard button.superview !== slot else { return }
-            slot.isUserInteractionEnabled = true
-            slot.addSubview(button)
-            button.translatesAutoresizingMaskIntoConstraints = false
+            guard openWeather != nil, let window, let bar = tabBar(in: window) else { return }
+            mount(clock, in: bar.leadingAccessoryView, alignTrailing: true)
+            if button.isHidden {
+                button.removeFromSuperview()
+            } else {
+                let slot = bar.trailingAccessoryView
+                slot.isUserInteractionEnabled = true
+                mount(button, in: slot, alignTrailing: false)
+            }
+        }
+
+        func detach() {
+            clock.removeFromSuperview()
+            button.removeFromSuperview()
+        }
+
+        private func mount(_ view: UIView, in slot: UIView, alignTrailing: Bool) {
+            guard view.superview !== slot else { return }
+            slot.addSubview(view)
+            view.translatesAutoresizingMaskIntoConstraints = false
+            let innerEdge = alignTrailing
+                ? view.trailingAnchor.constraint(equalTo: slot.trailingAnchor)
+                : view.leadingAnchor.constraint(equalTo: slot.leadingAnchor)
             NSLayoutConstraint.activate([
-                button.leadingAnchor.constraint(equalTo: slot.leadingAnchor),
-                button.trailingAnchor.constraint(lessThanOrEqualTo: slot.trailingAnchor),
-                button.centerYAnchor.constraint(equalTo: slot.centerYAnchor),
-                button.heightAnchor.constraint(lessThanOrEqualTo: slot.heightAnchor)
+                innerEdge,
+                view.widthAnchor.constraint(lessThanOrEqualTo: slot.widthAnchor),
+                view.centerYAnchor.constraint(equalTo: slot.centerYAnchor),
+                view.heightAnchor.constraint(lessThanOrEqualTo: slot.heightAnchor)
             ])
         }
 
@@ -455,11 +528,12 @@ struct TVWeatherForecastView: View {
                     Button("Done", role: .cancel) { dismiss() }.buttonStyle(TVActionStyle())
                 }
                 if let snapshot = session.weather.snapshot {
-                    if let current = snapshot.current(at: Date()) {
+                    if let current = snapshot.conditions {
                         Label("\(current.degrees) · \(current.summary)",
                               systemImage: weatherSymbol(current.summary, daylight: current.isDaytime))
                             .font(.title2.weight(.semibold))
-                        Text(current.isForecast ? "Hourly forecast" : "Nearby weather station")
+                        Text(current.validUntil <= Date() ? "Last available reading" :
+                            current.isForecast ? "Hourly forecast" : "Nearby weather station")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     HStack(spacing: 16) {

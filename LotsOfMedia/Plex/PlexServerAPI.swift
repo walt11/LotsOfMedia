@@ -171,8 +171,12 @@ struct PlexServerAPI: Sendable {
     // MARK: Subtitles
 
     /// A sidecar subtitle converted to SRT by the server.
-    func subtitleFile(streamID: Int) async throws -> Data {
-        try await data("/library/streams/\(streamID).srt", query: [URLQueryItem(name: "format", value: "srt")], timeout: 30).0
+    func subtitleFile(streamID: Int, key: String? = nil) async throws -> Data {
+        if isJellyfin {
+            guard let key, key.hasPrefix("/Videos/"), key.contains("/Subtitles/") else { throw PlexError.invalidResponse }
+            return try await JellyfinBridge(api: self).raw(key, timeout: 30)
+        }
+        return try await data("/library/streams/\(streamID).srt", query: [URLQueryItem(name: "format", value: "srt")], timeout: 30).0
     }
 
     /// Search online subtitle providers (via the server's agents).
@@ -311,32 +315,50 @@ struct PlexServerAPI: Sendable {
 
     func playlistItems(_ ratingKey: String) async throws -> [PlexMetadata] {
         try await Self.collectPages { start, size in
-            try await page("/playlists/\(ratingKey)/items", start: start, size: size)
+            let result = try await page("/playlists/\(ratingKey)/items", start: start, size: size)
+            guard result.hasCompleteMetadata else { throw PlexError.invalidResponse }
+            return result
         }
     }
 
-    /// Advances by the number actually returned, including servers that cap pages.
+    /// A short page may reflect a provider limit. Without an advertised total,
+    /// only an empty next page proves the end. Never publish a partial snapshot.
     static func collectPages(size: Int = 200, fetch: (Int, Int) async throws -> PlexContainer) async throws -> [PlexMetadata] {
+        guard size > 0 else { throw PlexError.invalidResponse }
         var items: [PlexMetadata] = []
+        var expected: Int?
+        var windows: Set<[String]> = []
         while true {
             try Task.checkCancellation()
             let page = try await fetch(items.count, size)
             try Task.checkCancellation()
-            guard !page.metadata.isEmpty else {
-                if let total = page.totalSize, items.count < total { throw PlexError.invalidResponse }
+            if let total = page.totalSize {
+                guard total >= 0, expected == nil || expected == total else { throw PlexError.invalidResponse }
+                expected = total
+            }
+            if let count = page.size, count != page.metadata.count { throw PlexError.invalidResponse }
+            if page.metadata.isEmpty {
+                guard expected == nil || items.count == expected else { throw PlexError.invalidResponse }
                 return items
             }
-            items += page.metadata
-            if let total = page.totalSize {
-                if items.count >= total { return items }
-            } else if page.metadata.count < size { return items }
+            if let offset = page.offset {
+                guard offset == items.count else { throw PlexError.invalidResponse }
+            } else {
+                let keys = page.metadata.map { $0.playlistItemID ?? $0.ratingKey }
+                guard windows.insert(keys).inserted else { throw PlexError.invalidResponse }
+            }
+            items.append(contentsOf: page.metadata)
+            if let total = expected {
+                guard items.count <= total else { throw PlexError.invalidResponse }
+                if items.count == total { return items }
+            }
         }
     }
 
     // MARK: Play state
 
     func timeline(ratingKey: String, key: String?, state: String, timeMs: Int, durationMs: Int?,
-                  sessionID: String, timeout: TimeInterval = 10) async throws {
+                  sessionID: String, isTranscoding: Bool = false, timeout: TimeInterval = 10) async throws {
         var q = [
             URLQueryItem(name: "ratingKey", value: ratingKey),
             URLQueryItem(name: "key", value: key ?? "/library/metadata/\(ratingKey)"),
@@ -345,6 +367,7 @@ struct PlexServerAPI: Sendable {
             URLQueryItem(name: "identifier", value: "com.plexapp.plugins.library"),
         ]
         if let durationMs { q.append(URLQueryItem(name: "duration", value: "\(durationMs)")) }
+        if isJellyfin { q.append(.init(name: "playMethod", value: isTranscoding ? "Transcode" : "DirectPlay")) }
         try await data("/:/timeline", query: q, headers: ["X-Plex-Session-Identifier": sessionID], timeout: timeout)
     }
 

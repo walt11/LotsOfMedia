@@ -130,11 +130,12 @@ struct HomeView: View {
         async let cw = try? api.continueWatching()
         async let h = api.homeHubs()
         async let deck = try? api.container("/library/onDeck").metadata
-        let watching = await cw ?? []
+        let result = await cw
+        let watching = result ?? continueWatching
         let upcoming = await deck ?? []
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, api.serverID == app.selectedServerID, ServerDirectory.shared.authorizes(api) else { return }
         continueWatching = watching.filter { mediaMode.includes($0) }
-        if mediaMode == .watch { HomeWidgetData.save(continueWatching, app: app) }
+        if result != nil, mediaMode == .watch { HomeWidgetData.save(continueWatching, app: app) }
         var seen = Set<String>()
         nextEpisodes = (upcoming + watching).filter { $0.kind == .episode && $0.progress == nil && seen.insert($0.ratingKey).inserted }
         do {
@@ -506,13 +507,22 @@ struct LibrarySectionView: View {
     @State private var hubs: [PlexHub] = []
     @State private var total: Int?
     @State private var nextOffset = 0
+    @State private var firstOffset = 0
+    @State private var songResults: [PlexMetadata] = []
+    @State private var songSearch = PageRequestState()
+    @State private var moreSongResults = false
+    @State private var searchOffset = 0
+    @State private var songSearchError: String?
+    @State private var indexing = false
+    @State private var indexMessage: String?
+    @State private var shuffleInProgress = false
     @State private var paging = PageRequestState()
     private var loadingPage: Bool { paging.isLoading }
     /// The list the page holds; when only the content changed (back from playing), it's
     /// refreshed in place so the scroll position stays.
     @State private var loadedKey = ""
     private var listKey: String {
-        "\(mode)-\(sort.key)-\(unwatchedOnly)-\(genre?.key ?? "")-\(decade?.key ?? "")-\(only4K)"
+        "\(section.key)-\(mode)-\(sort.key)-\(unwatchedOnly)-\(genre?.key ?? "")-\(decade?.key ?? "")-\(only4K)"
     }
     @State private var sort = LibrarySectionView.sorts[0]
     @State private var unwatchedOnly = false
@@ -532,16 +542,15 @@ struct LibrarySectionView: View {
     @State private var selection = BulkSelection()
     private var selectable: Bool { mode != .recommended && section.type != "photo" }
     private var selectedItems: [PlexMetadata] {
-        let byID = Dictionary(items.map { ($0.ratingKey, $0) }, uniquingKeysWith: { a, _ in a })
+        let byID = Dictionary((mode == .songs ? visibleSongs : items).map { ($0.ratingKey, $0) }, uniquingKeysWith: { a, _ in a })
         return selection.ids.compactMap { byID[$0] }
     }
 
     @State private var songQuery = ""
     @FocusState private var songQueryFocused: Bool
-    /// Read once per render (a big library has tens of thousands of songs to filter).
-    private var visibleSongs: [PlexMetadata] {
-        songQuery.isEmpty ? items : items.filter { LibrarySongFilter.matches($0, query: songQuery) }
-    }
+    private var songTerm: String { songQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var visibleSongs: [PlexMetadata] { songTerm.isEmpty ? items : songResults }
+    private var indexKey: String { "songIndex." + app.preferenceScope + "." + section.key }
     /// Shuffling a whole library queues a random selection: a 50,000-song queue would be saved
     /// to disk on every change and slow the player down.
     static let shuffleLimit = 1000
@@ -586,16 +595,13 @@ struct LibrarySectionView: View {
                             .submitLabel(.done)
                             .onSubmit { songQueryFocused = false }
                             .autocorrectionDisabled()
-                        Button { audio.play(Array(items.shuffled().prefix(Self.shuffleLimit)), serverID: app.selectedServerID ?? "", shuffle: true) } label: { Image(systemName: "shuffle") }.disabled(items.isEmpty || loadingPage).accessibilityLabel("Shuffle all songs")
+                        songShuffle
                     }.padding()
-                    if loadingPage, let total, total > items.count {
-                        Label(songQuery.isEmpty ? "Loading songs… \(items.count.formatted()) of \(total.formatted())"
-                                                : "Searching the \(items.count.formatted()) of \(total.formatted()) songs loaded so far",
-                              systemImage: "arrow.down.circle")
-                            .font(.caption).foregroundStyle(.secondary).padding(.horizontal)
-                    }
+                    if let indexMessage, indexing { Text(indexMessage).font(.caption).foregroundStyle(.secondary) }
+                    if songSearch.isLoading { ProgressView("Searching songs…") }
+                    if let songSearchError { Text(songSearchError).font(.caption).foregroundStyle(.secondary) }
                     let songs = visibleSongs
-                    if !songQuery.isEmpty && songs.isEmpty && !loadingPage { Text("No matching songs").foregroundStyle(.secondary) }
+                    if !songTerm.isEmpty && songs.isEmpty && !songSearch.isLoading && songSearchError == nil { Text("No matching songs").foregroundStyle(.secondary) }
                     LazyVStack(spacing: 0) {
                         ForEach(songs) { item in
                             SelectableRow(id: item.ratingKey, selection: $selection) {
@@ -606,11 +612,18 @@ struct LibrarySectionView: View {
                                     audio.play(songs, serverID: app.selectedServerID ?? "", startAt: songs.firstIndex(of: item) ?? 0)
                                 }
                             }
-                            .onAppear { if item.id == items.last?.id { Task { await loadMore() } } }
+                            .onAppear { if songTerm.isEmpty && item.id == items.last?.id { Task { await loadMore() } } }
                             Divider()
                         }
                     }.padding(.horizontal)
+                    if moreSongResults, !songSearch.isLoading {
+                        Button("More Results") { Task { await moreSongs() } }
+                    }
                 } else {
+                    if firstOffset > 0 {
+                        Button("Previous Items") { Task { await jump(to: max(0, firstOffset - pageSize), proxy: proxy) } }
+                            .disabled(loadingPage || selection.isActive)
+                    }
                     LazyVGrid(columns: columns, spacing: 16) {
                         ForEach(items) { item in
                             Group {
@@ -651,7 +664,7 @@ struct LibrarySectionView: View {
                 }
             }
         }
-        .overlay(alignment: .trailing) { if showsLetters { letterStrip(proxy) } }
+        .overlay(alignment: .trailing) { if showsLetters && !selection.isActive { letterStrip(proxy) } }
         }
         // Scrolling puts the keyboard away so the tab bar is reachable again.
         .scrollDismissesKeyboard(.immediately)
@@ -675,6 +688,12 @@ struct LibrarySectionView: View {
                         if section.type == "movie" || section.type == "show" {
                             Toggle("Unwatched Only", isOn: $unwatchedOnly)
                         }
+                        if mode == .songs {
+                            Toggle("Index Songs on Wi-Fi", isOn: Binding(get: { indexing }, set: { value in
+                                indexing = value
+                                UserDefaults.standard.set(value, forKey: indexKey)
+                            }))
+                        }
                         if mode == .all {
                             if !genres.isEmpty { filterPicker("Genre", systemImage: "theatermasks", options: genres, selection: $genre) }
                             if !decades.isEmpty { filterPicker("Decade", systemImage: "calendar", options: decades, selection: $decade) }
@@ -690,11 +709,108 @@ struct LibrarySectionView: View {
                 }
             }
         }
-        .refreshable { await reload() }
+        .refreshable { await reload(useCache: false) }
         .task(id: "\(listKey)-\(app.contentVersion)") {
             if listKey == loadedKey, !items.isEmpty || mode == .recommended { await refreshInPlace() } else { loadedKey = listKey; await reload() }
         }
         .task(id: "\(section.key)-\(app.isOnline)") { await loadFilters() }
+        .task(id: indexKey) { indexing = UserDefaults.standard.bool(forKey: indexKey) }
+        .task(id: "\(indexKey)-\(mode)-\(indexing)-\(SongCatalog.permitsIndexing)-\(app.isOnline)") {
+            guard mode == .songs, indexing else { return }
+            guard SongCatalog.permitsIndexing, let api = app.api else { indexMessage = "Song indexing paused until Wi-Fi is available."; return }
+            do {
+                try await SongCatalog(api: api, section: section.key).populate(api: api) { done, total in
+                    indexMessage = "Indexing \(done.formatted())" + (total.map { " of \($0.formatted()) songs" } ?? " songs")
+                }
+                if !Task.isCancelled { indexMessage = "Songs indexed for search" }
+            } catch {
+                if !Task.isCancelled { indexMessage = "Song indexing paused. It resumes on your next visit." }
+            }
+        }
+        .task(id: "\(listKey)-\(songTerm)-\(app.isOnline)") { await searchSongs() }
+    }
+
+    private var songShuffle: some View {
+        Menu {
+            if songTerm.isEmpty, app.isOnline {
+                Button("Shuffle Library (up to 1,000 songs)") {
+                    Task {
+                        guard let api = app.api else { return }
+                        shuffleInProgress = true
+                        defer { shuffleInProgress = false }
+                        do {
+                            let songPage = try await api.page("/library/sections/\(section.key)/all", start: 0,
+                                size: Self.shuffleLimit, query: [.init(name: "type", value: "10"), .init(name: "sort", value: "random")])
+                            guard !Task.isCancelled, api.serverID == app.selectedServerID, ServerDirectory.shared.authorizes(api) else { return }
+                            audio.play(songPage.metadata, serverID: api.serverID, shuffle: true)
+                        } catch { app.actionError = error.localizedDescription }
+                    }
+                }
+            }
+            Button("Shuffle \(min(visibleSongs.count, Self.shuffleLimit)) Loaded Songs") {
+                let pool = visibleSongs
+                let sample = pool.count > Self.shuffleLimit ? Array(pool.shuffled().prefix(Self.shuffleLimit)) : pool
+                audio.play(sample, serverID: app.selectedServerID ?? "", shuffle: true)
+            }.disabled(visibleSongs.isEmpty)
+        } label: { if shuffleInProgress { ProgressView() } else { Image(systemName: "shuffle") } }
+            .disabled(shuffleInProgress).accessibilityLabel("Shuffle songs")
+    }
+
+    private func searchSongs() async {
+        songSearch.reset()
+        let generation = songSearch.generation
+        songResults = []; moreSongResults = false; searchOffset = 0; songSearchError = nil
+        guard mode == .songs, !songTerm.isEmpty, let api = app.browseAPI else { return }
+        let term = songTerm
+        songResults = items.filter { LibrarySongFilter.matches($0, query: term) }
+        do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+        guard songSearch.begin() != nil else { return }
+        defer { songSearch.finish(generation) }
+        async let local = SongCatalog(api: api, section: section.key).matches(term)
+        let saved = await api.cachedSearch(term)
+        guard !Task.isCancelled, generation == songSearch.generation else { return }
+        mergeSongs(saved.flatMap(\.metadata))
+        if app.isOnline {
+            async let hubs = try? api.search(term)
+            await requestSongPage(api, term: term, generation: generation)
+            let matches = await hubs ?? []
+            guard !Task.isCancelled, generation == songSearch.generation else { return }
+            mergeSongs(matches.flatMap(\.metadata))
+        }
+        let indexed = await local
+        guard !Task.isCancelled, generation == songSearch.generation else { return }
+        mergeSongs(indexed)
+    }
+
+    private func mergeSongs(_ hits: [PlexMetadata]) {
+        var seen = Set(songResults.map(\.ratingKey))
+        songResults += hits.filter { item in
+            item.kind == .track && (item.librarySectionID.map { String($0) == section.key } ?? true) &&
+                LibrarySongFilter.matches(item, query: songTerm) && seen.insert(item.ratingKey).inserted
+        }
+    }
+
+    private func moreSongs() async {
+        guard let api = app.api, let generation = songSearch.begin() else { return }
+        defer { songSearch.finish(generation) }
+        await requestSongPage(api, term: songTerm, generation: generation)
+    }
+
+    private func requestSongPage(_ api: PlexServerAPI, term: String, generation: UUID) async {
+        do {
+            let page = try await api.page("/library/sections/\(section.key)/all", start: searchOffset, size: pageSize, query: [
+                .init(name: "type", value: "10"), .init(name: "sort", value: sort.key), .init(name: "title", value: term)
+            ])
+            guard !Task.isCancelled, generation == songSearch.generation, term == songTerm else { return }
+            mergeSongs(page.metadata)
+            searchOffset += page.metadata.count
+            moreSongResults = !page.metadata.isEmpty && (page.totalSize.map { searchOffset < $0 } ?? true)
+            songSearchError = nil
+        } catch {
+            guard !Task.isCancelled, generation == songSearch.generation else { return }
+            songSearchError = "Server search failed. Showing saved results."
+            moreSongResults = true
+        }
     }
 
     private func filterPicker(_ title: String, systemImage: String, options: [PlexDirectory], selection: Binding<PlexDirectory?>) -> some View {
@@ -705,7 +821,7 @@ struct LibrarySectionView: View {
         .pickerStyle(.menu)
     }
 
-    /// Down the right edge: pick a letter to jump there (loading pages up to it).
+    /// Pick a letter to open its first page directly.
     private func letterStrip(_ proxy: ScrollViewProxy) -> some View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 1) {
@@ -761,25 +877,42 @@ struct LibrarySectionView: View {
     }
     private var showsLettersCandidate: Bool { mode == .all && sort.key == "titleSort" && section.type != "photo" }
 
-    /// Loads pages up to the letter's first title, then scrolls there.
     private func jump(to letter: Letter, proxy: ScrollViewProxy) async {
-        let offset = letters.prefix { $0 != letter }.reduce(0) { $0 + $1.size }
-        while nextOffset <= offset, total.map({ nextOffset < $0 }) ?? true {
-            let before = nextOffset
-            await loadMore()
-            if nextOffset == before { break }
-        }
-        // The list can hold slightly fewer items than the server listed (duplicates are dropped).
-        guard !items.isEmpty else { return }
-        let id = items[min(offset, items.count - 1)].id
-        withAnimation { proxy.scrollTo(id, anchor: .top) }
+        guard letters.contains(letter) else { return }
+        await jump(to: letters.prefix { $0 != letter }.reduce(0) { $0 + $1.size }, proxy: proxy)
     }
 
-    /// Fresher watched marks and progress for what's already listed, in one request. The full
-    /// song list (no watch state) isn't reloaded at all.
+    /// Open just the requested window, with backward and forward paging enabled.
+    private func jump(to offset: Int, proxy: ScrollViewProxy) async {
+        guard let api = app.browseAPI, !selection.isActive else { return }
+        paging.reset()
+        guard let generation = paging.begin() else { return }
+        defer { paging.finish(generation) }
+        let (path, query) = listRequest()
+        do {
+            let page = try await api.page(path, start: offset, size: pageSize, query: query)
+            guard generation == paging.generation, !Task.isCancelled else { return }
+            var seen = Set<String>()
+            let fresh = page.metadata.filter { mediaMode.includes($0) && seen.insert($0.id).inserted }
+            guard let first = fresh.first, page.offset == nil || page.offset == offset else {
+                error = "The library changed. Refresh to update its letters."
+                return
+            }
+            items = fresh
+            firstOffset = offset
+            nextOffset = offset + page.metadata.count
+            total = page.totalSize ?? total
+            error = nil
+            await Task.yield()
+            guard generation == paging.generation else { return }
+            proxy.scrollTo(first.id, anchor: .top)
+        } catch {
+            if generation == paging.generation, !Task.isCancelled { self.error = error.localizedDescription }
+        }
+    }
+
     private func refreshInPlace() async {
         switch mode {
-        case .songs: return
         case .recommended:
             let result = (try? await app.browseAPI?.sectionHubs(section.key)) ?? []
             if !result.isEmpty, !Task.isCancelled { hubs = mediaMode.filter(result) }
@@ -789,14 +922,14 @@ struct LibrarySectionView: View {
             let (path, query) = listRequest()
             // Deep in a long list, only the top is refetched (what just played is usually there);
             // items further down keep their marks until the list is reloaded.
-            let count = min(max(nextOffset, pageSize), Self.refreshWindow)
-            guard let page = try? await api.page(path, start: 0, size: count, query: query),
+            let count = mode == .songs ? pageSize : min(max(nextOffset - firstOffset, pageSize), Self.refreshWindow)
+            guard let page = try? await api.page(path, start: firstOffset, size: count, query: query, cachedFirst: mode == .songs),
                   generation == paging.generation, !Task.isCancelled else { return }
             var seen = Set<String>()
             let fresh = page.metadata.filter { mediaMode.includes($0) && seen.insert($0.id).inserted }
-            if nextOffset <= count {
+            if nextOffset - firstOffset <= count {
                 items = fresh
-                nextOffset = page.metadata.count
+                nextOffset = firstOffset + page.metadata.count
                 total = page.totalSize ?? (page.metadata.count < count ? nextOffset : nil)
             } else {
                 let byID = Dictionary(fresh.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -825,55 +958,37 @@ struct LibrarySectionView: View {
         return (path, query)
     }
 
-    private func reload() async {
+    private func reload(useCache: Bool = true) async {
         paging.reset()
         let generation = paging.generation
         items = []
         total = nil
         nextOffset = 0
+        firstOffset = 0
         error = nil
-        if mode == .songs {
-            guard let api = app.browseAPI, let ticket = paging.begin() else { return }
-            defer { paging.finish(ticket) }
-            // Songs appear page by page as they load (search and Shuffle use what's loaded so far,
-            // and the list says when more are still coming).
-            let size = 300
-            do {
-                while true {
-                    let page = try await api.page("/library/sections/\(section.key)/all", start: nextOffset, size: size, query: [
-                        URLQueryItem(name: "type", value: "10"), URLQueryItem(name: "sort", value: sort.key),
-                    ])
-                    guard generation == paging.generation, !Task.isCancelled else { return }
-                    nextOffset += page.metadata.count
-                    items += page.metadata.filter { $0.kind == .track }
-                    total = page.totalSize ?? total
-                    if page.metadata.isEmpty || (total.map { nextOffset >= $0 } ?? (page.metadata.count < size)) { break }
-                }
-                total = nextOffset
-            } catch { if generation == paging.generation && !Task.isCancelled { self.error = error.localizedDescription } }
-        } else if mode == .recommended {
+        if mode == .recommended {
             let result = (try? await app.browseAPI?.sectionHubs(section.key)) ?? []
             guard generation == paging.generation, !Task.isCancelled else { return }
             hubs = mediaMode.filter(result)
         } else {
-            await loadMore()
+            await loadMore(useCache: useCache)
             if showsLettersCandidate { await loadLetters() } else { letters = [] }
         }
     }
 
-    private func loadMore() async {
+    private func loadMore(useCache: Bool = true) async {
         guard let api = app.browseAPI, !loadingPage else { return }
         if let total, nextOffset >= total { return }
         guard let generation = paging.begin() else { return }
         defer { paging.finish(generation) }
         let (path, query) = listRequest()
         do {
-            let page = try await api.page(path, start: nextOffset, size: pageSize, query: query)
+            let page = try await api.page(path, start: nextOffset, size: pageSize, query: query, cachedFirst: useCache && mode == .songs)
             guard generation == paging.generation, !Task.isCancelled else { return }
             error = nil
             nextOffset += page.metadata.count
             var existing = Set(items.map(\.id))
-            items += page.metadata.filter { mediaMode.includes($0) && existing.insert($0.id).inserted }
+            items += page.metadata.filter { (mode == .songs ? $0.kind == .track : mediaMode.includes($0)) && existing.insert($0.id).inserted }
             total = page.metadata.isEmpty ? nextOffset : page.totalSize ?? (page.metadata.count < pageSize ? nextOffset : nil)
         } catch {
             guard generation == paging.generation, !Task.isCancelled else { return }
@@ -1410,7 +1525,7 @@ struct SearchView: View {
     private var offlineMatches: [DownloadRecord] {
         OfflineSearch.matches(downloads.records, query: trimmed, mode: mediaMode, category: filter)
     }
-    private var historyKey: String { "search.history.\(mediaMode.rawValue).\(app.currentUserID ?? "").\(app.selectedServerID ?? "")" }
+    private var historyKey: String { "search.history.\(mediaMode.rawValue).\(app.mediaOwnerID ?? "").\(app.selectedServerID ?? "")" }
     private var trimmed: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var visible: [PlexHub] {
         (trimmed.isEmpty ? suggestions : hubs).compactMap { hub in
@@ -1737,12 +1852,22 @@ struct ContinueWatchingRow: View {
 
 // MARK: - Create playlists
 
+@MainActor
+private func playlistAPI(app: AppState, source: AudioPlayer.Entry?) -> PlexServerAPI? {
+    guard let source else { return app.isOnline ? app.api : nil }
+    guard NetworkMonitor.shared.isConnected, AudioPlayer.shared.current == source else { return nil }
+    return source.authorizedAPI
+}
+
 struct CreatePlaylistView: View {
     @Environment(\.mediaMode) private var mediaMode
     @Environment(AppState.self) private var app
     @Environment(\.dismiss) private var dismiss
     var initialSection: PlexDirectory? = nil
     var seedItems: [PlexMetadata] = []
+    var source: AudioPlayer.Entry? = nil
+    private var sourceAPI: PlexServerAPI? { playlistAPI(app: app, source: source) }
+    private var serverName: String { sourceAPI.flatMap { ServerDirectory.shared.server(id: $0.serverID)?.name } ?? "your server" }
     @State private var title = ""
     @State private var sections: [PlexDirectory] = []
     @State private var sectionID = ""
@@ -1769,7 +1894,7 @@ struct CreatePlaylistView: View {
                     ContentUnavailableView {
                         Label("Playlist Created", systemImage: "checkmark.circle.fill")
                     } description: {
-                        Text("“\(created.title)” is saved to \(app.selectedServer?.name ?? "your Plex server") with \(selected.count) items.")
+                        Text("“\(created.title)” is saved to \(serverName) with \(selected.count) items.")
                     } actions: { Button("Done") { dismiss() }.prominentButton() }
                 } else {
                     List {
@@ -1832,7 +1957,7 @@ struct CreatePlaylistView: View {
                                 }
                             }
                         }
-                        if !app.isOnline { Text("Connect to your server to create a playlist.").foregroundStyle(.secondary) }
+                        if sourceAPI == nil { Text("Connect to your server to create a playlist.").foregroundStyle(.secondary) }
                     }
                     .disabled(saving)
                     .overlay { if saving { ProgressView("Creating playlist…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) } }
@@ -1845,7 +1970,7 @@ struct CreatePlaylistView: View {
                 if created == nil {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Create") { Task { await save() } }
-                            .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selected.isEmpty || saving || !app.isOnline)
+                            .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selected.isEmpty || saving || sourceAPI == nil)
                     }
                 }
             }
@@ -1871,7 +1996,7 @@ struct CreatePlaylistView: View {
     private func loadLibraries() async {
         loadingLibraries = true
         defer { loadingLibraries = false }
-        guard let api = app.api, app.isOnline else { error = "Connect to your server to choose media."; return }
+        guard let api = sourceAPI else { error = "Connect to your server to choose media."; return }
         do {
             sections = try await api.sections()
             try Task.checkCancellation()
@@ -1881,7 +2006,7 @@ struct CreatePlaylistView: View {
     }
 
     private func loadMore() async {
-        guard hasMore, let api = app.api, let section = currentSection, let generation = paging.begin() else { return }
+        guard hasMore, let api = sourceAPI, let section = currentSection, let generation = paging.begin() else { return }
         defer { paging.finish(generation) }
         let type = section.type == "artist" ? "10" : section.type == "show" ? "4" : "1"
         var filters = [URLQueryItem(name: "type", value: type), URLQueryItem(name: "sort", value: "titleSort")]
@@ -1899,7 +2024,7 @@ struct CreatePlaylistView: View {
     }
 
     private func save() async {
-        guard let api = app.api, app.isOnline else { error = "Connect to your server to create this playlist."; return }
+        guard let api = sourceAPI else { error = "Connect to your server to create this playlist."; return }
         saving = true
         defer { saving = false }
         do { created = try await api.createPlaylist(title: title, items: selected); error = nil }
@@ -1911,8 +2036,10 @@ struct AddToPlaylistView: View {
     @Environment(AppState.self) private var app
     @Environment(\.dismiss) private var dismiss
     let items: [PlexMetadata]
-    init(item: PlexMetadata) { items = [item] }
-    init(items: [PlexMetadata]) { self.items = items }
+    private let source: AudioPlayer.Entry?
+    private var sourceAPI: PlexServerAPI? { playlistAPI(app: app, source: source) }
+    init(item: PlexMetadata, source: AudioPlayer.Entry? = nil) { items = [item]; self.source = source }
+    init(items: [PlexMetadata]) { self.items = items; source = nil }
     @State private var playlists: [PlexMetadata] = []
     @State private var loading = true
     @State private var saving = false
@@ -1931,11 +2058,14 @@ struct AddToPlaylistView: View {
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
-            .disabled(saving || !app.isOnline)
+            .disabled(saving || sourceAPI == nil)
+            .safeAreaInset(edge: .bottom) {
+                if source != nil && sourceAPI == nil { Text("The song or connection changed. Reopen this menu to try again.").padding() }
+            }
             .overlay { if saving { ProgressView("Adding…") } }
             .pageTitle("Add to Playlist")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() }.disabled(saving) } }
-            .sheet(isPresented: $creating, onDismiss: { Task { await load() } }) { CreatePlaylistView(seedItems: items) }
+            .sheet(isPresented: $creating, onDismiss: { Task { await load() } }) { CreatePlaylistView(seedItems: items, source: source) }
             .task { await load() }
             .refreshable { await load() }
             .interactiveDismissDisabled(saving)
@@ -1944,7 +2074,7 @@ struct AddToPlaylistView: View {
     private func load() async {
         loading = true
         defer { loading = false }
-        guard let api = app.api, app.isOnline else { error = "Connect to your server to edit playlists."; return }
+        guard let api = sourceAPI else { error = "Connect to your server to edit playlists."; return }
         do {
             let type = items.first?.kind == .track ? "audio" : "video"
             playlists = try await api.playlists().filter { $0.playlistType == type && $0.smart != true }
@@ -1952,7 +2082,7 @@ struct AddToPlaylistView: View {
         } catch { self.error = error.localizedDescription }
     }
     private func add(_ playlist: PlexMetadata) async {
-        guard let api = app.api else { return }
+        guard let api = sourceAPI else { return }
         saving = true
         defer { saving = false }
         do { try await api.addToPlaylist(playlist.ratingKey, items: items); app.libraryChanged(); dismiss() }
@@ -2214,7 +2344,7 @@ enum HomeWidgetData {
                            Fmt.remaining(ms: item.duration, offset: item.viewOffset)].compactMap { $0 }.joined(separator: " · "),
                 imageURL: app.imageURL(item.kind == .episode ? item.thumb : (item.art ?? item.thumb), width: 640, height: 360),
                 progress: item.progress)
-        }, serverID: app.browseAPI?.serverID).save()
+        }, serverID: app.browseAPI?.serverID, userID: app.mediaOwnerID).save()
         WidgetCenter.shared.reloadTimelines(ofKind: "ContinueWatching")
     }
 }

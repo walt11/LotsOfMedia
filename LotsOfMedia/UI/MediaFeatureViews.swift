@@ -114,7 +114,7 @@ struct PlaybackPreferencesView: View {
 }
 
 struct SleepTimerMenu: View {
-    let player: AVPlayer
+    let player: any PlaybackSleepTarget
     var endLabel: String? = "End of Current Item"
     var body: some View {
         Menu {
@@ -238,6 +238,8 @@ struct PlaylistEditorView: View {
     @State var items: [PlexMetadata]
     var onSaved: () -> Void
     @State private var original: [PlexMetadata] = []
+    @State private var originalTitle = ""
+    @State private var source: PlexServerAPI?
     @State private var photo: PhotosPickerItem?
     @State private var artwork: Data?
     @State private var loadingArtwork = false
@@ -247,10 +249,16 @@ struct PlaylistEditorView: View {
         NavigationStack {
             List {
                 Section("Playlist") {
-                    TextField("Name", text: $title)
-                    PhotosPicker(selection: $photo, matching: .images) { Label(artwork == nil ? "Choose Artwork" : "Artwork Selected", systemImage: "photo") }
-                    if loadingArtwork { ProgressView("Loading artwork…") }
-                    if let artwork, let image = UIImage(data: artwork) { Image(uiImage: image).resizable().scaledToFit().frame(height: 100) }
+                    if app.api?.isJellyfin == true {
+                        Text(title)
+                        Text("Change the name and artwork in Jellyfin. You can reorder or remove items here.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        TextField("Name", text: $title)
+                        PhotosPicker(selection: $photo, matching: .images) { Label(artwork == nil ? "Choose Artwork" : "Artwork Selected", systemImage: "photo") }
+                        if loadingArtwork { ProgressView("Loading artwork…") }
+                        if let artwork, let image = UIImage(data: artwork) { Image(uiImage: image).resizable().scaledToFit().frame(height: 100) }
+                    }
                 }
                 Section("Tracks / Videos") {
                     ForEach(Array(items.enumerated()), id: \.offset) { _, item in Text(item.title) }
@@ -258,7 +266,7 @@ struct PlaylistEditorView: View {
                         .onMove { items.move(fromOffsets: $0, toOffset: $1) }
                 }
                 if let error { Text(error).foregroundStyle(.red) }
-                if saving { ProgressView("Saving to Plex…") }
+                if saving { ProgressView("Saving playlist…") }
             }.environment(\.editMode, .constant(.active))
                 .disabled(saving)
                 .pageTitle("Edit Playlist")
@@ -267,7 +275,7 @@ struct PlaylistEditorView: View {
                     ToolbarItem(placement: .confirmationAction) { Button("Save") { Task { await save() } }.disabled(saving || loadingArtwork || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
                 }
                 .interactiveDismissDisabled(saving)
-                .onAppear { original = items }
+                .onAppear { if source == nil { original = items; originalTitle = title; source = app.api } }
                 .task(id: photo) {
                     guard let photo else { return }
                     loadingArtwork = true
@@ -283,28 +291,47 @@ struct PlaylistEditorView: View {
         }
     }
     private func save() async {
-        guard let api = app.api else { error = "Connect to your server to edit playlists."; return }
+        guard let api = source, api.serverID == app.api?.serverID, ServerDirectory.shared.authorizes(api) else {
+            error = "The active server changed. Reopen the playlist to edit it."; return
+        }
         guard original.allSatisfy({ $0.playlistItemID != nil }) else { error = "This server did not provide playlist entry IDs. Refresh and try again."; return }
         saving = true; defer { saving = false }
         do {
-            let current = try await api.playlistItems(id)
+            let current = try await LibraryCache.$requireFresh.withValue(true) { try await api.playlistItems(id) }
             guard current.map(\.playlistItemID) == original.map(\.playlistItemID) else {
                 error = "This playlist changed on another device. Close the editor and refresh before editing again."; return
             }
-            try await api.renamePlaylist(id, title: title)
+            if title != originalTitle, !api.isJellyfin {
+                try await api.renamePlaylist(id, title: title)
+                originalTitle = title
+            }
             let kept = Set(items.compactMap(\.playlistItemID))
             for entry in original where !kept.contains(entry.playlistItemID!) { try await api.removePlaylistEntry(id, entryID: entry.playlistItemID!) }
-            // Refresh the baseline after each mutation so retry never repeats successful deletes.
-            original = original.filter { kept.contains($0.playlistItemID!) }
-            var previous: String?
-            for item in items {
-                try await api.movePlaylistEntry(id, entryID: item.playlistItemID!, after: previous)
-                previous = item.playlistItemID
+            var order = original.compactMap(\.playlistItemID).filter(kept.contains)
+            let target = items.compactMap(\.playlistItemID)
+            guard order.count == target.count, Set(order).count == order.count else { throw PlexError.invalidResponse }
+            for (index, entry) in target.enumerated() where order[index] != entry {
+                guard let from = order.firstIndex(of: entry), ServerDirectory.shared.authorizes(api) else { throw PlexError.invalidResponse }
+                if api.isJellyfin {
+                    try await JellyfinBridge(api: api).call("/Playlists/\(id)/Items/\(entry)/Move/\(index)", method: "POST")
+                } else {
+                    try await api.movePlaylistEntry(id, entryID: entry, after: index > 0 ? order[index-1] : nil)
+                }
+                order.remove(at: from)
+                order.insert(entry, at: index)
             }
-            if let artwork { try await api.uploadPlaylistArtwork(id, jpeg: artwork) }
+            if let artwork, !api.isJellyfin { try await api.uploadPlaylistArtwork(id, jpeg: artwork) }
+            let verified = try await LibraryCache.$requireFresh.withValue(true) { try await api.playlistItems(id) }
+            guard verified.compactMap(\.playlistItemID) == target else {
+                throw PlexError.unsupported("The server returned a different order. Refresh the playlist.")
+            }
             onSaved(); dismiss()
         } catch {
-            if let refreshed = try? await api.playlistItems(id) { original = refreshed }
+            // Never treat another editor's additions as the baseline for pending removals.
+            if let refreshed = try? await LibraryCache.$requireFresh.withValue(true, operation: { try await api.playlistItems(id) }),
+               Set(refreshed.compactMap(\.playlistItemID)).isSubset(of: Set(original.compactMap(\.playlistItemID))) {
+                original = refreshed
+            }
             self.error = "Some changes may have saved. \(error.localizedDescription)"
             onSaved()
         }

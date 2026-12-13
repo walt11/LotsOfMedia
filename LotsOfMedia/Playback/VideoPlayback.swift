@@ -33,6 +33,7 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
     }
 
     let player = AVPlayer()
+    var sleepTarget: any PlaybackSleepTarget { player }
     @Published private(set) var request: VideoPlayRequest
     /// Items that play automatically after the current one (playlist / next episodes).
     @Published private(set) var upNext: [VideoPlayRequest] = []
@@ -82,6 +83,8 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
     private var avoidHEVC = false
     private var timeObserver: Any?
     private var subtitleObserver: Any?
+    private var subtitleChoice: UUID?
+    private var subtitleWrite: Task<Void, Never>?
     private var cues: [SubtitleCue] = []
     private var nativeLegible: [AVMediaSelectionOption] = []
     private var cancellables = Set<AnyCancellable>()
@@ -181,6 +184,10 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
         guard !stopped, id == request.id else { return }
         stopCurrentTranscode()
         guard !stopped, !upNext.isEmpty else { return }
+        // No observer or final report may associate the old item's time with the next request.
+        itemCancellables.removeAll()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
         let next = upNext.removeFirst()
         if let handOff, BuiltInPlayer.handles(next, quality: quality) {
             let rest = upNext
@@ -200,6 +207,8 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
         recoveryAttempts = 0
         quality = initialQuality
         request = r
+        subtitleChoice = nil
+        isSwitchingSubtitles = false
         metadata = r.item
         isTranscoding = false
         burnSubtitleID = nil
@@ -562,6 +571,7 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
 
     /// Match the subtitle the server (or download) says is selected.
     private func applyInitialSubtitle() async {
+        guard subtitleChoice == nil else { return }
         if request.localURL != nil {
             let rec = request.downloadID.flatMap { id in DownloadManager.shared.records.first { $0.id == id } }
             if let f = rec?.subtitleFiles.first(where: \.selected),
@@ -577,39 +587,58 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
     }
 
     func selectSubtitle(_ option: SubtitleOption, persist: Bool = true) async {
+        guard !stopped else { return }
+        let choice = UUID()
+        subtitleChoice = choice
         isSwitchingSubtitles = true
-        defer { isSwitchingSubtitles = false }
+        defer { if subtitleChoice == choice { isSwitchingSubtitles = false } }
         let part = metadata.primaryPart
         switch option.source {
         case .off:
             clearCues()
             selectNative(nil)
             if burnSubtitleID != nil { restartTranscode(burn: nil) }
-            if persist, let part { try? await api?.selectStreams(partID: part.id, audioStreamID: nil, subtitleStreamID: 0) }
+            if persist, let part { await persistSubtitle(0, partID: part.id, choice: choice) }
         case .localFile(let url):
             guard let data = try? Data(contentsOf: url) else { return }
             setCues(SubtitleParser.parse(data))
             selectNative(nil)
         case .sidecar(let id):
-            guard let api, let data = try? await api.subtitleFile(streamID: id) else {
-                errorMessageForSubtitles("Couldn't load that subtitle from your server.")
+            guard let api, let data = try? await api.subtitleFile(streamID: id, key: part?.subtitleStreams.first(where: { $0.id == id })?.key) else {
+                if subtitleChoice == choice { errorMessageForSubtitles("Couldn't load that subtitle from your server.") }
                 return
             }
+            guard subtitleChoice == choice else { return }
             setCues(SubtitleParser.parse(data))
             selectNative(nil)
             if burnSubtitleID != nil { restartTranscode(burn: nil) }
-            if persist, let part { try? await api.selectStreams(partID: part.id, audioStreamID: nil, subtitleStreamID: id) }
+            if persist, let part { await persistSubtitle(id, partID: part.id, choice: choice) }
         case .native(let i):
             clearCues()
             selectNative(nativeLegible.indices.contains(i) ? nativeLegible[i] : nil)
         case .burn(let id):
             clearCues()
             selectNative(nil)
-            if persist, let part { try? await api?.selectStreams(partID: part.id, audioStreamID: nil, subtitleStreamID: id) }
+            if persist, let part { await persistSubtitle(id, partID: part.id, choice: choice) }
+            guard subtitleChoice == choice else { return }
             if !isTranscoding || burnSubtitleID != id { restartTranscode(burn: id) }
         }
+        guard subtitleChoice == choice else { return }
         selectedSubtitleID = option.id
         if persist { rememberSubtitleChoice(option) }
+    }
+
+    /// Finish an in-flight write before sending its replacement so the server keeps the newest choice.
+    private func persistSubtitle(_ id: Int, partID: Int, choice: UUID) async {
+        guard let api else { return }
+        let previous = subtitleWrite
+        let write = Task { [weak self] in
+            await previous?.value
+            guard self?.subtitleChoice == choice else { return }
+            try? await api.selectStreams(partID: partID, audioStreamID: nil, subtitleStreamID: id)
+        }
+        subtitleWrite = write
+        await write.value
     }
 
     private func rememberSubtitleChoice(_ option: SubtitleOption) {
@@ -633,14 +662,16 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
         subtitleText = message
         Task {
             try? await Task.sleep(for: .seconds(3))
-            if cues.isEmpty { subtitleText = nil }
+            if cues.isEmpty, subtitleText == message { subtitleText = nil }
         }
     }
 
     private func selectNative(_ option: AVMediaSelectionOption?) {
         guard let item = player.currentItem else { return }
+        let choice = subtitleChoice
         Task {
-            if let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) {
+            if let group = try? await item.asset.loadMediaSelectionGroup(for: .legible),
+               player.currentItem === item, choice == subtitleChoice, !stopped {
                 item.select(option, in: group)
             }
         }
@@ -677,12 +708,17 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
     /// Download a search result to the server, then switch to it.
     func addSubtitle(_ result: PlexStream) async throws {
         guard let api else { return }
+        let choice = UUID(), ratingKey = metadata.ratingKey
+        subtitleChoice = choice
+        isSwitchingSubtitles = false
         let before = Set((metadata.primaryPart?.subtitleStreams ?? []).map(\.id))
-        try await api.addSubtitle(ratingKey: metadata.ratingKey, result: result)
+        try await api.addSubtitle(ratingKey: ratingKey, result: result)
         // The server fetches it in the background; wait for it to appear.
         for _ in 0..<10 {
-            try? await Task.sleep(for: .seconds(1.5))
-            guard let fresh = try? await api.metadata(metadata.ratingKey) else { continue }
+            try await Task.sleep(for: .seconds(1.5))
+            guard subtitleChoice == choice else { return }
+            guard let fresh = try? await api.metadata(ratingKey) else { continue }
+            guard subtitleChoice == choice else { return }
             if let added = fresh.primaryPart?.subtitleStreams.first(where: { !before.contains($0.id) }) {
                 metadata = fresh.usingPlaybackVersion(of: request.item)
                 rebuildSubtitleOptions()
@@ -712,9 +748,9 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
         }
         guard let api else { return nil }
         let item = request.item
-        let sid = sessionID
+        let sid = sessionID, converting = isTranscoding
         return Task.detached {
-            try? await api.timeline(ratingKey: item.ratingKey, key: item.key, state: state, timeMs: pos, durationMs: dur, sessionID: sid)
+            try? await api.timeline(ratingKey: item.ratingKey, key: item.key, state: state, timeMs: pos, durationMs: dur, sessionID: sid, isTranscoding: converting)
         }
     }
 
@@ -727,6 +763,7 @@ final class VideoPlaybackController: ObservableObject, VideoQueueing {
         if PlaybackSleepTimer.shared.isSet(for: player) { PlaybackSleepTimer.shared.cancel() }
         let final = report(force: true, state: "stopped")
         stopped = true
+        subtitleChoice = nil
         player.pause()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         timeObserver = nil
@@ -840,7 +877,7 @@ final class PlexPlayerViewController: UIViewController, AVPlayerViewControllerDe
 
     private func showError(_ message: String) {
         let alert = UIAlertController(title: "Can't Play", message: message, preferredStyle: .alert)
-        if let downloadID = playback?.request.downloadID {
+        if let downloadID = playback?.request.downloadID, DownloadManager.shared.canRedownloadPlayable(downloadID) {
             alert.addAction(UIAlertAction(title: "Download Playable Version", style: .default) { [weak self] _ in
                 DownloadManager.shared.redownloadPlayable(downloadID)
                 self?.dismiss(animated: true)
@@ -863,8 +900,9 @@ final class PlexPlayerViewController: UIViewController, AVPlayerViewControllerDe
 enum VideoPresenter {
     /// Apple's player when it can play the file; the built-in player otherwise.
     @discardableResult
-    static func present(_ request: VideoPlayRequest, upNext: [VideoPlayRequest] = [], app: AppState) -> (any VideoQueueing)? {
-        guard let top = topViewController() else { return nil }
+    static func present(_ request: VideoPlayRequest, upNext: [VideoPlayRequest] = [], app: AppState,
+                        from presenter: UIViewController? = nil) -> (any VideoQueueing)? {
+        guard let top = presenter ?? topViewController() else { return nil }
         if BuiltInPlayer.handles(request, quality: app.effectiveVideoQuality) {
             return presentBuiltIn(request, upNext: upNext, app: app, from: top)
         }
@@ -880,12 +918,16 @@ enum VideoPresenter {
             }
         }
         playback.handOff = { [weak vc, weak app] next, rest in
-            guard let vc, let app else { return }
+            guard let vc, let app, let playback = vc.playback else { return }
+            let deadline = PlaybackSleepTimer.shared.detachDeadline(from: playback.player)
             vc.dismiss(animated: true) {
                 Task { @MainActor in
                     await playback.stop()
                     guard let top = topViewController() else { return }
-                    app.activeVideoPlayback = presentBuiltIn(next, upNext: rest, app: app, from: top)
+                    guard deadline.map({ $0 > Date() }) ?? true else { return }
+                    let nextPlayer = presentBuiltIn(next, upNext: rest, app: app, from: top)
+                    app.activeVideoPlayback = nextPlayer
+                    PlaybackSleepTimer.shared.restoreDeadline(deadline, to: nextPlayer)
                 }
             }
         }
@@ -908,6 +950,21 @@ enum VideoPresenter {
                 if app?.activeVideoPlayback === playback { app?.activeVideoPlayback = nil }
                 app?.playbackEnded()
             }
+        }
+        playback.handOffIfNeeded = { [weak vc, weak app] next, rest in
+            guard let vc, let app, !BuiltInPlayer.handles(next, quality: app.effectiveVideoQuality) else { return false }
+            let deadline = PlaybackSleepTimer.shared.detachDeadline(from: vc.playback)
+            vc.dismiss(animated: true) {
+                Task { @MainActor in
+                    await vc.playback.stop()
+                    guard deadline.map({ $0 > Date() }) ?? true else { return }
+                    app.activeVideoPlayback = present(next, upNext: rest, app: app)
+                    if let target = app.activeVideoPlayback?.sleepTarget {
+                        PlaybackSleepTimer.shared.restoreDeadline(deadline, to: target)
+                    }
+                }
+            }
+            return true
         }
         top.present(vc, animated: true)
         return playback

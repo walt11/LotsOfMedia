@@ -99,7 +99,8 @@ struct TVLiveTVView: View {
             TVLivePlaybackController.debugLog("page onPlayPauseCommand full=\(now.isFullScreen)")
             #endif
             guard now.channel != nil else { return }
-            if now.isFullScreen { now.togglePause() } else { now.isFullScreen = true }
+            if now.errorMessage != nil, let channel = now.channel { watch(channel) }
+            else if now.isFullScreen { now.togglePause() } else { now.isFullScreen = true }
         }
         .sheet(item: $selected) { airing in
             TVAiringDetail(airing: airing) { channel in selected = nil; watch(channel) }
@@ -420,8 +421,17 @@ struct TVGuideGrid<Menu: View>: View {
                     // scrolling list (which isn't clipped, for the focus lift, so a line on it reached up
                     // past the grid once scrolled); as tall as the rows, which may run past the frame.
                     .overlay(alignment: .topLeading) {
-                        TimelineView(.everyMinute) { _ in
+                        TimelineView(.everyMinute) { context in
                             nowLine(perSecond: perSecond).frame(height: CGFloat(channels.count) * (rowHeight + 6) + 20, alignment: .top)
+                                .onChange(of: LiveTVStore.slot(containing: context.date)) { _, slot in
+                                    guard !now.isFullScreen, windowStart < slot else { return }
+                                    windowStart = slot
+                                    if case .airing(let id) = focus, let old = airing(withID: id), old.endsAt <= context.date,
+                                       let channel = channels.first(where: { $0.id == old.channelID }) {
+                                        anchorTime = context.date
+                                        focus = currentProgramFocus(for: channel)
+                                    }
+                                }
                         }
                     }
                 }
@@ -897,6 +907,7 @@ struct TVLiveMiniGuide: View {
 final class TVLiveNow {
     static let shared = TVLiveNow()
     private(set) var channel: LiveChannel?
+    private(set) var errorMessage: String?
     var isFullScreen = false {
         didSet {
             #if DEBUG
@@ -913,6 +924,7 @@ final class TVLiveNow {
     @ObservationIgnored private var activeObserver: NSObjectProtocol?
     /// When the corner window was paused because the app went inactive (the screen saver).
     @ObservationIgnored private var pausedInactive: Date?
+    @ObservationIgnored private var resumeAfterInactivity = false
     /// When playback last paused or played, so a press handled one way isn't handled again another.
     @ObservationIgnored private var lastRateChange = Date.distantPast
     /// When Play/Pause last paused or played here: one press can arrive more than one way.
@@ -922,7 +934,7 @@ final class TVLiveNow {
     /// take it while a channel plays (the shared command center, and the channel's own Now Playing
     /// session, whichever tvOS uses), and are removed when it stops.
     @ObservationIgnored private var nowPlaying: MPNowPlayingSession?
-    @ObservationIgnored private var commandsRegistered = false
+    @ObservationIgnored private var commandTargets: [(MPRemoteCommand, Any)] = []
 
     private init() {
         // Away at the Home Screen, the app stops keeping the server's live session alive and the
@@ -960,7 +972,9 @@ final class TVLiveNow {
 
     /// Paused for being away, not by the viewer: picks up again on a quick return.
     func holdForBackground() {
-        controller?.player.pause()
+        guard let player, player.timeControlStatus != .paused else { return }
+        resumeAfterInactivity = true
+        player.pause()
         if pausedInactive == nil { pausedInactive = wentToBackground ?? Date() }
     }
 
@@ -979,8 +993,10 @@ final class TVLiveNow {
         TVLivePlaybackController.debugLog("app will resign active")
         #endif
         guard let controller, !isFullScreen else { return }
-        controller.player.pause()
+        guard pausedInactive == nil else { return }
         pausedInactive = date
+        resumeAfterInactivity = controller.player.timeControlStatus != .paused
+        if resumeAfterInactivity { controller.player.pause() }
     }
 
     /// Back from the screen saver: a quick look away picks up again; after longer the channel closes.
@@ -990,10 +1006,12 @@ final class TVLiveNow {
         #endif
         guard let paused = pausedInactive else { return }
         pausedInactive = nil
+        let resume = resumeAfterInactivity
+        resumeAfterInactivity = false
         guard let controller else { return }
         if date.timeIntervalSince(paused) > 15 || controller.player.currentItem?.status == .failed {
             stop()
-        } else {
+        } else if resume {
             controller.player.play()
         }
     }
@@ -1004,12 +1022,13 @@ final class TVLiveNow {
         } else {
             let c = TVLivePlaybackController(channel: channel, session: session) { [weak self] in self?.stop() }
             c.onChannelChange = { [weak self] in self?.channel = $0 }
+            c.onError = { [weak self] in self?.errorMessage = $0 }
             controller = c
             rateObservation = c.player.observe(\.rate) { [weak self] player, _ in
                 #if DEBUG
                 TVLivePlaybackController.debugLog("rate=\(player.rate)")
                 #endif
-                DispatchQueue.main.async { MainActor.assumeIsolated { self?.lastRateChange = Date() } }
+                DispatchQueue.main.async { [weak self] in self?.lastRateChange = Date() }
             }
             c.start()
             // After start(): it has the music step aside, which clears the shared commands.
@@ -1055,29 +1074,33 @@ final class TVLiveNow {
         session.automaticallyPublishesNowPlayingInfo = true
         for center in [MPRemoteCommandCenter.shared(), session.remoteCommandCenter] {
             for command in [center.togglePlayPauseCommand, center.playCommand, center.pauseCommand] {
-                command.addTarget { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        #if DEBUG
-                        TVLivePlaybackController.debugLog("live command \(center === session.remoteCommandCenter ? "session" : "shared")")
-                        #endif
-                        guard let self, self.channel != nil else { return }
-                        // In the corner window, Play/Pause returns to the channel full screen.
-                        if self.isFullScreen { self.togglePause() } else { self.isFullScreen = true }
+                let isToggle = command === center.togglePlayPauseCommand
+                let isPlay = command === center.playCommand
+                let target = command.addTarget { [weak self, weak player] _ in
+                    Task { @MainActor in
+                        guard let self, let player, self.player === player else { return }
+                        if isToggle {
+                            if self.isFullScreen { self.togglePause() } else { self.isFullScreen = true }
+                        } else {
+                            self.lastToggle = Date()
+                            if isPlay { player.play() } else {
+                                self.resumeAfterInactivity = false
+                                player.pause()
+                            }
+                        }
                     }
                     return .success
                 }
+                commandTargets.append((command, target))
             }
         }
         session.becomeActiveIfPossible { _ in }
         nowPlaying = session
-        commandsRegistered = true
     }
 
     private func unregisterCommands() {
-        guard commandsRegistered else { return }
-        commandsRegistered = false
-        let shared = MPRemoteCommandCenter.shared()
-        for command in [shared.togglePlayPauseCommand, shared.playCommand, shared.pauseCommand] { command.removeTarget(nil) }
+        for (command, target) in commandTargets { command.removeTarget(target) }
+        commandTargets.removeAll()
         nowPlaying = nil
     }
 
@@ -1088,8 +1111,11 @@ final class TVLiveNow {
         unregisterCommands()
         rateObservation = nil
         pausedInactive = nil
+        resumeAfterInactivity = false
+        wentToBackground = nil
         controller?.stop()
         controller = nil
+        errorMessage = nil
         channel = nil
         isFullScreen = false
     }
@@ -1248,8 +1274,16 @@ struct TVLiveHero: View {
             info.frame(maxWidth: .infinity, alignment: .topLeading)
             ZStack {
                 if let channel = now.channel, !now.isFullScreen, let player = now.player {
-                    TVLiveMiniPlayer(channel: channel, player: player, focus: focus, size: Self.window)
-                        .transition(.opacity)
+                    if let message = now.errorMessage {
+                        VStack(spacing: 20) {
+                            Text(message).font(.caption).lineLimit(3).multilineTextAlignment(.center)
+                            Button("Retry Channel") { now.controller?.watch(channel) }
+                                .focused(focus)
+                        }
+                    } else {
+                        TVLiveMiniPlayer(channel: channel, player: player, focus: focus, size: Self.window)
+                            .transition(.opacity)
+                    }
                 } else {
                     artwork.transition(.opacity)
                 }
@@ -1418,11 +1452,12 @@ final class TVLivePlaybackController: NSObject {
     private var stopped = false
     private var live: LiveTVStore { .shared }
     var onChannelChange: ((LiveChannel) -> Void)?
+    var onError: ((String?) -> Void)?
+    private var failed = false
     /// The channel watched before this one, for Last Channel.
     private var previousChannel: LiveChannel?
     /// The previous stream being stopped on the server.
     private var ending: Task<Void, Never>?
-    private var jumpShown = false
     private var awakeObservation: NSKeyValueObservation?
 
     init(channel: LiveChannel, session: TVSession, onClose: @escaping () -> Void) {
@@ -1453,6 +1488,8 @@ final class TVLivePlaybackController: NSObject {
 
     private func tune(_ ch: LiveChannel, resolveRoute: Bool = false) {
         tuneTask?.cancel()
+        failed = false
+        onError?(nil)
         channel = ch
         updateMenu()
         #if DEBUG
@@ -1462,6 +1499,7 @@ final class TVLivePlaybackController: NSObject {
             // Arrives a few seconds later, like a tuned channel.
             tuneTask = Task {
                 try? await Task.sleep(for: .seconds(4))
+                guard !stopped, !Task.isCancelled else { return }
                 player.replaceCurrentItem(with: AVPlayerItem(url: url))
                 player.play()
             }
@@ -1470,10 +1508,12 @@ final class TVLivePlaybackController: NSObject {
         #endif
         guard let oldAPI = streamAPI ?? session.api, let dvr = live.dvr else { return }
         let previousEnd = ending
-        tuneTask = Task {
+        tuneTask = Task { [weak self] in
             // The stream is tied to this device's identifier, so the old one must be fully
             // stopped first: a late stop would end the new stream (the server then answers 400).
             await previousEnd?.value
+            await LiveSessionGate.wait(for: oldAPI)
+            guard let self, !stopped else { return }
             do {
                 try Task.checkCancellation()
                 let api = resolveRoute ? ((try? await ConnectionResolver.playbackRoute(replacing: oldAPI)) ?? oldAPI) : oldAPI
@@ -1481,7 +1521,9 @@ final class TVLivePlaybackController: NSObject {
                 guard ServerDirectory.shared.authorizes(api) else { throw URLError(.userAuthenticationRequired) }
                 streamAPI = api
                 let connection = ServerDirectory.shared.server(id: api.serverID)?.connections.first { $0.uri == api.baseURL.absoluteString }
-                let quality = recoveryQuality ?? TVVideoQuality.current(isRelay: connection?.relay ?? session.isRelayConnection)
+                let relay = connection?.relay ?? session.isRelayConnection
+                let target = recoveryQuality ?? TVVideoQuality.current(isRelay: relay)
+                let quality: StreamingQuality = relay && recoveryQuality != nil ? .limited(target, to: TVVideoQuality.relayQuality) : target
                 var url: URL?
                 // Setting up the stream can fail once while the server is still letting go of the
                 // last one: stop it, wait a moment, and go through the whole sequence again.
@@ -1545,8 +1587,8 @@ final class TVLivePlaybackController: NSObject {
 
     /// Changes channel without leaving the player.
     func watch(_ ch: LiveChannel) {
-        guard ch.id != channel.id else { return }
-        previousChannel = channel
+        guard ch.id != channel.id || failed else { return }
+        if ch.id != channel.id { previousChannel = channel }
         endSession()
         recoveryAttempts = 0
         recoveryQuality = nil
@@ -1556,6 +1598,7 @@ final class TVLivePlaybackController: NSObject {
 
     func refreshMenu() {
         updateMenu()
+        updateJumpToLive()
         installGuide()
     }
 
@@ -1585,15 +1628,20 @@ final class TVLivePlaybackController: NSObject {
         statusObservation = nil
         let time = player.currentTime().seconds
         player.replaceCurrentItem(with: nil)
+        updateJumpToLive()
         guard let s = liveSession, let api = streamAPI else { return }
         liveSession = nil
+        let cancelledTune = tuneTask
         ending = Task {
+            // Any setup retry that already sent a stop must finish before this final stop.
+            await cancelledTune?.value
             let route = resolveRoute ? ((try? await ConnectionResolver.playbackRoute(replacing: api)) ?? api) : api
             let ms = time.isFinite ? Int(time * 1000) : 0
             try? await route.timeline(ratingKey: s.ratingKey, key: s.path, state: "stopped",
                                       timeMs: ms, durationMs: nil, sessionID: PlexClient.identifier, timeout: 2)
             await route.stopTranscode(sessionID: PlexClient.identifier)
         }
+        if let ending { LiveSessionGate.register(ending, for: api) }
     }
 
     private func recoverLive() {
@@ -1687,12 +1735,13 @@ final class TVLivePlaybackController: NSObject {
 
     /// After pausing or rewinding, a Jump to Live button returns to the live edge.
     private func updateJumpToLive() {
-        guard let item = player.currentItem, let range = item.seekableTimeRanges.last?.timeRangeValue else { return }
-        let behind = range.end.seconds - player.currentTime().seconds
+        guard let viewController else { return }
+        let end = player.currentItem?.seekableTimeRanges.last?.timeRangeValue.end.seconds
+        let behind = end.map { $0 - player.currentTime().seconds } ?? 0
         let show = behind.isFinite && behind > 30
-        guard show != jumpShown else { return }
-        jumpShown = show
-        viewController?.contextualActions = show ? [UIAction(title: "Jump to Live", image: UIImage(systemName: "forward.end.alt.fill")) { [weak self] _ in
+        let isShowingAction = !viewController.contextualActions.isEmpty
+        guard show != isShowingAction else { return }
+        viewController.contextualActions = show ? [UIAction(title: "Jump to Live", image: UIImage(systemName: "forward.end.alt.fill")) { [weak self] _ in
             guard let self, let end = self.player.currentItem?.seekableTimeRanges.last?.timeRangeValue.end else { return }
             self.player.seek(to: end)
             self.player.play()
@@ -1716,7 +1765,13 @@ final class TVLivePlaybackController: NSObject {
     }
 
     private func showError(_ message: String) {
+        failed = true
+        onError?(message)
         let alert = UIAlertController(title: "Live TV", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Retry", style: .default) { [weak self] _ in
+            guard let self else { return }
+            self.watch(self.channel)
+        })
         alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in self?.onClose() })
         viewController?.present(alert, animated: true)
     }
