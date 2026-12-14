@@ -175,6 +175,7 @@ final class TVSession {
         TVLiveNow.shared.stop()
         Keychain.set(nil as Data?, for: "accountToken")
         Keychain.set(nil as Data?, for: "primaryAccountToken")
+        TailscaleDirectory.saved = nil
         ServerDirectory.shared.replaceSessionServers([])
         LibraryCache.clear()
         token = nil; user = nil; api = nil; sections = []; homeUsers = []; currentHomeUser = nil

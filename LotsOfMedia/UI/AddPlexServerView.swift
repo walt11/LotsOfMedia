@@ -9,6 +9,11 @@ struct AddPlexServerView: View {
     @State private var serverToken = ""
     @State private var message: String?
     @State private var devices: [TailscaleDirectory.Device]?
+    @State private var hasSavedClient = false
+    @State private var loadingDevices = false
+    @State private var directoryError: String?
+    /// The refresh the current device list came from.
+    @State private var deviceTicket = 0
     @State private var matches: [PlexDiscovery.Match] = []
     @State private var scanID = 0
     @State private var scanning = false
@@ -69,6 +74,7 @@ struct AddPlexServerView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
             }
             .task(id: scanID) { await scan(scanID) }
+            .task(id: scanID) { await loadSavedDevices(scanID) }
             // A different account must not see the previous one's servers or devices.
             .onChange(of: app.accountToken) { _, _ in dismiss() }
         }
@@ -109,15 +115,23 @@ struct AddPlexServerView: View {
 
     private var directory: some View {
         Section {
-            if devices != nil {
-                Button("Hide Device List") { devices = nil }
-            } else {
+            if loadingDevices {
+                HStack(spacing: 12) {
+                    ProgressView()
+                    Text("Loading Tailscale devices…").foregroundStyle(.secondary)
+                }
+            } else if devices == nil {
+                if let directoryError { Text(directoryError).foregroundStyle(.red) }
                 NavigationLink {
-                    TailscaleDeviceListView { devices = $0 }
+                    TailscaleDeviceListView { devices = $0; deviceTicket = scanID; directoryError = nil }
                 } label: {
                     Label("Load Tailscale Device List", systemImage: "list.bullet")
                 }
                 .accessibilityIdentifier("tailscale-list")
+            }
+            if hasSavedClient {
+                Button("Forget Tailscale Credentials", role: .destructive) { forgetClient() }
+                    .accessibilityIdentifier("tailscale-forget")
             }
         } footer: {
             Text("Optional. Requires read-only access to your Tailscale device list. LotsOfMedia has no affiliation with or endorsement from Tailscale Inc.")
@@ -136,6 +150,35 @@ struct AddPlexServerView: View {
         }
     }
 
+    /// Uses the saved OAuth client, so the list is here without typing anything.
+    @MainActor private func loadSavedDevices(_ ticket: Int) async {
+        guard !sample else { return }
+        let saved = TailscaleDirectory.saved
+        hasSavedClient = saved != nil
+        // Coming back from the device list form shouldn't ask Tailscale again.
+        guard let saved, devices == nil || ticket != deviceTicket else { return }
+        loadingDevices = true
+        defer { loadingDevices = false }
+        directoryError = nil
+        do {
+            let list = try await TailscaleDirectory.devices(clientID: saved.clientID, secret: saved.secret)
+            // Forgotten or replaced while the request was under way.
+            guard !Task.isCancelled, TailscaleDirectory.saved == saved else { return }
+            devices = list
+            deviceTicket = ticket
+        } catch {
+            guard !Task.isCancelled, !(error is CancellationError), TailscaleDirectory.saved == saved else { return }
+            directoryError = error.localizedDescription
+        }
+    }
+
+    private func forgetClient() {
+        TailscaleDirectory.saved = nil
+        hasSavedClient = false
+        devices = nil
+        directoryError = nil
+    }
+
     @MainActor private func scan(_ ticket: Int) async {
         scanning = true
         defer { if scanID == ticket { scanning = false } }
@@ -143,6 +186,7 @@ struct AddPlexServerView: View {
         if sample {
             matches = [.init(name: "Living Room NAS", url: URL(string: "http://100.80.0.2:32400")!, serverID: "sample")]
             devices = [.init(name: "office-mac", address: "100.80.0.9")]
+            hasSavedClient = true
             return
         }
         #endif
@@ -189,7 +233,7 @@ struct AddPlexServerView: View {
     }
 }
 
-/// One read-only look at the tailnet's devices. The credentials stay in this screen's memory.
+/// Enter an OAuth client for a read-only look at the tailnet's devices. It is saved once it works.
 private struct TailscaleDeviceListView: View {
     @Environment(\.dismiss) private var dismiss
     let didLoad: ([TailscaleDirectory.Device]) -> Void
@@ -223,7 +267,7 @@ private struct TailscaleDeviceListView: View {
                 .disabled(clientID.isEmpty || secret.isEmpty || request != nil)
                 Link("Setup instructions on tailscale.com", destination: URL(string: "https://tailscale.com/docs/features/oauth-clients")!)
             } footer: {
-                Text("Only Tailscale receives these credentials. LotsOfMedia clears the list when you leave Add Plex Server and never saves the secret.")
+                Text("Only Tailscale receives these credentials. LotsOfMedia saves them in this device’s Keychain so you don’t need to enter them again. You can remove them at any time in Add Plex Server.")
             }
         }
         .pageTitle("Tailscale Device List")
@@ -238,6 +282,7 @@ private struct TailscaleDeviceListView: View {
             do {
                 let devices = try await TailscaleDirectory.devices(clientID: clientID, secret: secret)
                 try Task.checkCancellation()
+                TailscaleDirectory.saved = .init(clientID: clientID, secret: secret)
                 if devices.isEmpty { message = "No authorized devices with Tailscale IPv4 addresses were found." }
                 else { didLoad(devices); dismiss() }
             } catch {

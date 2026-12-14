@@ -218,6 +218,7 @@ final class AppState {
         AudioPlayer.shared.stop()
         Keychain.set(nil as Data?, for: "accountToken")
         Keychain.set(nil as Data?, for: "primaryAccountToken")
+        TailscaleDirectory.saved = nil
         LibraryCache.clear()
         Task { await WatchlistStore.shared.refresh(token: nil) }
         accountToken = nil

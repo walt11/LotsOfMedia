@@ -242,6 +242,11 @@ struct TVAddPlexServerView: View {
     @State private var signingIn = false
     @State private var showingDirectory = false
     @State private var devices: [TailscaleDirectory.Device]?
+    @State private var hasSavedClient = false
+    @State private var loadingDevices = false
+    @State private var directoryError: String?
+    /// The refresh the current device list came from.
+    @State private var deviceTicket = 0
     @State private var matches: [PlexDiscovery.Match] = []
     @State private var scanID = 0
     @State private var scanning = false
@@ -297,12 +302,20 @@ struct TVAddPlexServerView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(TVTheme.background.ignoresSafeArea())
         .task(id: scanID) { await scan(scanID) }
+        .task(id: scanID) { await loadSavedDevices(scanID) }
         .fullScreenCover(isPresented: $signingIn) { TVSignInView() }
         .fullScreenCover(isPresented: $showingDirectory) {
             TVTailscaleDirectoryView { list in
                 devices = list
+                deviceTicket = scanID
+                directoryError = nil
+                hasSavedClient = true
                 showingDirectory = false
             }
+        }
+        // The credentials are also saved when they work but the network has no usable devices.
+        .onChange(of: showingDirectory) { _, showing in
+            if !showing && !sample { hasSavedClient = TailscaleDirectory.saved != nil }
         }
         .onChange(of: session.token) { _, _ in
             signingIn = false
@@ -369,9 +382,13 @@ struct TVAddPlexServerView: View {
                 .padding(.horizontal, -18)
                 .frame(maxHeight: min(475, 26 + CGFloat(matches.count + others.count) * 113 + (others.isEmpty ? 0 : 64)))
             }
-            if devices != nil {
-                Button("Hide Device List") { devices = nil }.buttonStyle(TVActionStyle(compact: true))
-            } else {
+            if loadingDevices {
+                ProgressView("Loading Tailscale devices…")
+            } else if devices == nil {
+                if let directoryError {
+                    Text(directoryError).font(.caption).foregroundStyle(TVTheme.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Button { showingDirectory = true } label: {
                     Label("Load Tailscale Device List", systemImage: "list.bullet")
                 }
@@ -381,10 +398,44 @@ struct TVAddPlexServerView: View {
                 Text("Optional · Requires read-only access to your Tailscale device list.")
                     .font(.caption).foregroundStyle(TVTheme.secondary)
             }
+            if hasSavedClient {
+                Button("Forget Tailscale Credentials") { forgetClient() }
+                    .buttonStyle(TVActionStyle(compact: true))
+                    .accessibilityIdentifier("tailscale-forget")
+            }
         }
         .padding(.top, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .focusSection()
+    }
+
+    /// Uses the saved OAuth client, so the list is here without typing anything.
+    @MainActor private func loadSavedDevices(_ ticket: Int) async {
+        guard !sample else { return }
+        let saved = TailscaleDirectory.saved
+        hasSavedClient = saved != nil
+        // Coming back from the device list form shouldn't ask Tailscale again.
+        guard let saved, devices == nil || ticket != deviceTicket else { return }
+        loadingDevices = true
+        defer { loadingDevices = false }
+        directoryError = nil
+        do {
+            let list = try await TailscaleDirectory.devices(clientID: saved.clientID, secret: saved.secret)
+            // Forgotten or replaced while the request was under way.
+            guard !Task.isCancelled, TailscaleDirectory.saved == saved else { return }
+            devices = list
+            deviceTicket = ticket
+        } catch {
+            guard !Task.isCancelled, !(error is CancellationError), TailscaleDirectory.saved == saved else { return }
+            directoryError = error.localizedDescription
+        }
+    }
+
+    private func forgetClient() {
+        TailscaleDirectory.saved = nil
+        hasSavedClient = false
+        devices = nil
+        directoryError = nil
     }
 
     @MainActor private func scan(_ ticket: Int) async {
@@ -475,7 +526,7 @@ private struct TVTailscaleDirectoryView: View {
             Text("Tailscale Device List").font(TVTheme.title(54))
             Text("Create a Tailscale OAuth client with only the Devices Core read permission (devices:core:read).")
                 .font(.callout)
-            Text("Only Tailscale receives these credentials. LotsOfMedia clears the list when you leave Add Plex Server and never saves the secret.")
+            Text("Only Tailscale receives these credentials. LotsOfMedia saves them in this device’s Keychain so you don’t need to enter them again. You can remove them at any time in Add Plex Server.")
                 .font(.caption).foregroundStyle(TVTheme.secondary)
             TextField("OAuth client ID", text: $clientID).textInputAutocapitalization(.never).autocorrectionDisabled()
             SecureField("OAuth client secret", text: $secret)
@@ -485,6 +536,7 @@ private struct TVTailscaleDirectoryView: View {
                     do {
                         let devices = try await TailscaleDirectory.devices(clientID: clientID, secret: secret)
                         try Task.checkCancellation()
+                        TailscaleDirectory.saved = .init(clientID: clientID, secret: secret)
                         if devices.isEmpty { message = "No authorized devices with Tailscale IPv4 addresses were found." }
                         else { didLoad(devices) }
                     } catch {

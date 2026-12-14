@@ -96,6 +96,19 @@ final class TailscaleDirectoryTests: XCTestCase {
         }
     }
 
+    func testOAuthClientIsRememberedReplacedAndForgotten() {
+        let before = TailscaleDirectory.saved
+        defer { TailscaleDirectory.saved = before }
+        let first = TailscaleDirectory.Credentials(clientID: "one", secret: "fixture-1")
+        let second = TailscaleDirectory.Credentials(clientID: "two", secret: "fixture-2")
+        TailscaleDirectory.saved = first
+        XCTAssertEqual(TailscaleDirectory.saved, first)
+        TailscaleDirectory.saved = second
+        XCTAssertEqual(TailscaleDirectory.saved, second)
+        TailscaleDirectory.saved = nil
+        XCTAssertNil(TailscaleDirectory.saved)
+    }
+
     func testCancellationIsNotReportedAsAnAuthenticationFailure() async throws {
         let task = Task {
             withUnsafeCurrentTask { $0?.cancel() }

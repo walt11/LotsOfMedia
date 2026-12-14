@@ -1,11 +1,25 @@
 import Foundation
 
-/// Optional, one-shot directory lookup. Neither credential nor bearer token is persisted.
+/// Optional, read-only device lookup. The OAuth client is kept in this device's Keychain once it has
+/// worked; the short-lived access token and the device list are never saved.
 enum TailscaleDirectory {
     struct Device: Identifiable, Equatable, Sendable {
         let name: String
         let address: String
         var id: String { address }
+    }
+
+    struct Credentials: Codable, Equatable, Sendable {
+        let clientID: String
+        let secret: String
+    }
+
+    private static let savedKey = "tailscaleOAuthClient"
+
+    /// The OAuth client last used successfully. Set to nil to forget it.
+    static var saved: Credentials? {
+        get { Keychain.data(for: savedKey).flatMap { try? JSONDecoder().decode(Credentials.self, from: $0) } }
+        set { Keychain.set(newValue.flatMap { try? JSONEncoder().encode($0) }, for: savedKey) }
     }
 
     private struct Token: Decodable {

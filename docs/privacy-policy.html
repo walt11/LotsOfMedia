@@ -56,7 +56,7 @@ th{color:var(--sub);font-weight:600;text-transform:uppercase;letter-spacing:0.04
 footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-family:var(--mono);font-size:0.8rem;color:var(--sub);display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px}
 </style></head><body>
 <div class="wrap">
-  <p class="eyebrow">Privacy Policy — Effective December 13, 2026</p>
+  <p class="eyebrow">Privacy Policy — Effective December 14, 2026</p>
   <h1>How LotsOfMedia handles your data</h1>
   <p class="dek">LotsOfMedia is an app for watching and listening to media on <strong>your own Plex or Jellyfin server</strong>. The app connects to Plex and the media servers you choose. Optional features can also connect to Apple services, the National Weather Service and Tailscale. <strong>There is no LotsOfMedia server</strong>, app analytics, advertising, or in-app tracking.</p>
 
@@ -87,7 +87,7 @@ footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-fa
     </div>
     <div class="facts-row">
       <div class="k">Tailscale device list<span class="indent">read-only access to device names and IP addresses</span></div>
-      <div class="v cond">Only on request</div>
+      <div class="v cond">If you set it up</div>
     </div>
     <div class="facts-row">
       <div class="k">Weather requests<span class="indent">city search goes to Apple; approximate coordinates go to the National Weather Service</span></div>
@@ -134,7 +134,7 @@ footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-fa
     <h3 id="tailscale">Finding a Plex server over Tailscale on iPhone, iPad and Apple TV</h3>
     <p>This is an optional way to reach your own Plex server. LotsOfMedia is not affiliated with, endorsed by or sponsored by Tailscale Inc. The app does not include Tailscale software or run a VPN. You install and sign in to Tailscale separately, under Tailscale’s own terms and privacy policy.</p>
     <p><strong>Automatic scan.</strong> When you open <em>Add Plex Server</em> or refresh the list, LotsOfMedia checks addresses it knows from Plex or saved connections. It may ask your device’s DNS service, including MagicDNS if enabled, to look up a server name. The app checks each matching address for a Plex server ID without sending your Plex token. This scan does not request your Tailscale device list.</p>
-    <p><strong>Optional device list.</strong> If you choose <em>Load Tailscale Device List</em> and submit the form, LotsOfMedia sends your OAuth client ID and secret directly to Tailscale over HTTPS. It uses a temporary, read-only access token to request your network’s device list. The list can include devices that do not run Plex. The app shows their names and IP addresses so you can choose which device to check. LotsOfMedia keeps the OAuth credentials, access token and list in memory only. You can clear the list with <em>Hide Device List</em> or by leaving <em>Add Plex Server</em>.</p>
+    <p><strong>Optional device list.</strong> If you choose <em>Load Tailscale Device List</em> and submit the form, LotsOfMedia sends your OAuth client ID and secret directly to Tailscale over HTTPS. It uses a temporary, read-only access token to request your network’s device list. The list can include devices that do not run Plex. The app shows their names and IP addresses so you can choose which device to check. Once the credentials work, LotsOfMedia saves the client ID and secret in the Keychain on that device. The app then requests the list again each time you open <em>Add Plex Server</em> or refresh the list. The credentials are sent only to Tailscale. The access token and device list are kept in memory only. To remove the saved credentials, choose <em>Forget Tailscale Credentials</em> in <em>Add Plex Server</em> or sign out of Plex.</p>
     <p><strong>Connecting to a server.</strong> When you select a device or enter an address, the server receives the app version, device model and a persistent app identifier. It may also receive a Plex token to access your library. After a successful connection, LotsOfMedia saves the Plex server’s name, ID, address and any Plex token on your device so it can reconnect.</p>
     <p>See <a href="https://tailscale.com/privacy-policy">Tailscale’s privacy policy</a> for how it handles your information. A network administrator can <a href="https://tailscale.com/docs/features/oauth-clients">revoke the OAuth client</a> in Tailscale’s admin console.</p>
   </section>
@@ -191,7 +191,7 @@ footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-fa
     <div class="sec-head"><span class="sec-num">§07</span><h2>Your controls</h2></div>
     <ul>
       <li><strong>Remove downloads</strong> one at a time, or all at once in Settings.</li>
-      <li><strong>Sign out of Plex</strong> in Settings to remove your Plex sign-in. This also clears your saved Plex servers, including their Tailscale addresses. It leaves your Jellyfin connections and the app identifier in place.</li>
+      <li><strong>Sign out of Plex</strong> in Settings to remove your Plex sign-in. This also clears your saved Plex servers, including their Tailscale addresses, and any saved Tailscale credentials. It leaves your Jellyfin connections and the app identifier in place.</li>
       <li><strong>Remove a manually added Plex server</strong> by swiping left on its name under <em>Settings → Server</em> on iPhone or iPad, or by pressing and holding its name in Settings on Apple TV, and choosing <em>Remove</em>.</li>
       <li><strong>Removing the app</strong> removes its app container and downloads. Keychain items and files you exported may persist. Sign out before removing the app to remove the associated sign-in.</li>
       <li>What your Plex server keeps (such as watch history) is managed in Plex, under your Plex account.</li>
@@ -201,7 +201,7 @@ footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-fa
   <section id="security">
     <div class="sec-head"><span class="sec-num">§08</span><h2>Security</h2></div>
     <p>LotsOfMedia uses HTTPS for plex.tv and the Tailscale device list. Connections to your media server can use HTTPS or HTTP. HTTP alone leaves tokens and media unencrypted in transit. If you use HTTP over Tailscale, keep Tailscale connected on both devices so the traffic travels through its encrypted tunnel.</p>
-    <p>LotsOfMedia stores media server sign-in tokens in the Keychain on Apple devices or in the channel’s local registry on Roku.</p>
+    <p>LotsOfMedia stores media server sign-in tokens in the Keychain on Apple devices or in the channel’s local registry on Roku. Tailscale credentials, if you enter them, are also stored in the Keychain.</p>
   </section>
 
   <section id="built-with-ai">
@@ -227,7 +227,7 @@ footer{margin-top:64px;padding-top:24px;border-top:1px solid var(--line);font-fa
 
   <footer>
     <span>LotsOfMedia · net.jwalter.LotsOfMedia</span>
-    <span>Last updated December 13, 2026 · <a href="support.html">Support</a></span>
+    <span>Last updated December 14, 2026 · <a href="support.html">Support</a></span>
   </footer>
 </div>
 </body></html>
