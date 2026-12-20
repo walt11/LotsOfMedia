@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">LotsOfMedia</string>
+    <string name="widget_title">Continue Watching</string>
+    <string name="widget_description">Pick up where you left off.</string>
+    <string name="widget_empty_title">Nothing in progress</string>
+    <string name="widget_empty_message">Open LotsOfMedia to start watching.</string>
+    <string name="shortcut_resume">Resume Watching</string>
+    <string name="shortcut_resume_long">Resume what you were watching</string>
+    <string name="shortcut_next">Next Episode</string>
+    <string name="shortcut_next_long">Play the next episode you\'re up to</string>
+    <string name="shortcut_downloads">Downloads</string>
+    <string name="shortcut_downloads_long">Show what\'s downloaded</string>
+</resources>

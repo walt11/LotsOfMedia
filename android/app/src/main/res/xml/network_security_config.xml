@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Plex and Jellyfin servers on a home network, over Tailscale or behind a plain-HTTP address are
+     reached without TLS, as the iOS app allows with NSAllowsLocalNetworking and its Tailscale
+     exception. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

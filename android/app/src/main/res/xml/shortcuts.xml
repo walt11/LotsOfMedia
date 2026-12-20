@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="resume"
+        android:enabled="true"
+        android:icon="@drawable/shortcut_resume"
+        android:shortcutShortLabel="@string/shortcut_resume"
+        android:shortcutLongLabel="@string/shortcut_resume_long">
+        <intent android:action="android.intent.action.VIEW" android:data="lotsofmedia://resume"
+            android:targetPackage="net.jwalter.lotsofmedia" android:targetClass="net.jwalter.lotsofmedia.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="next_episode"
+        android:enabled="true"
+        android:icon="@drawable/shortcut_next"
+        android:shortcutShortLabel="@string/shortcut_next"
+        android:shortcutLongLabel="@string/shortcut_next_long">
+        <intent android:action="android.intent.action.VIEW" android:data="lotsofmedia://next-episode"
+            android:targetPackage="net.jwalter.lotsofmedia" android:targetClass="net.jwalter.lotsofmedia.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="downloads"
+        android:enabled="true"
+        android:icon="@drawable/shortcut_downloads"
+        android:shortcutShortLabel="@string/shortcut_downloads"
+        android:shortcutLongLabel="@string/shortcut_downloads_long">
+        <intent android:action="android.intent.action.VIEW" android:data="lotsofmedia://downloads"
+            android:targetPackage="net.jwalter.lotsofmedia" android:targetClass="net.jwalter.lotsofmedia.MainActivity" />
+    </shortcut>
+</shortcuts>
