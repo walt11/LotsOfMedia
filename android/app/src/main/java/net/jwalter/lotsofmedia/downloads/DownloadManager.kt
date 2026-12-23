@@ -20,7 +20,15 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import android.util.AtomicFile
+import kotlinx.serialization.SerialName
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -56,6 +64,18 @@ enum class DownloadQuality(val label: String, val targetHeight: Int?, val bitrat
 }
 
 @Serializable
+data class ViewerProgress(
+    val offset: Int, val watched: Boolean, val pending: Boolean,
+    val completedAt: Long? = null, val revision: String = UUID.randomUUID().toString()
+)
+
+internal fun viewerKey(serverID: String): String {
+    val server = ServerDirectory.server(serverID)
+    return if (server?.isJellyfin == true) server.jellyfinUserID?.let { "jf:$it" } ?: "local"
+        else AppState.currentUserID?.let { "plex:$it" } ?: "local"
+}
+
+@Serializable
 data class DownloadRecord(
     val id: String,
     val serverID: String,
@@ -73,15 +93,31 @@ data class DownloadRecord(
     var error: String? = null,
     var mediaID: Int? = null,
     var addedAt: Long = System.currentTimeMillis(),
-    var viewOffset: Int? = null,
-    var watched: Boolean = false,
-    /** Progress made offline, sent to the server once it can be reached. */
+    @SerialName("viewOffset") val legacyOffset: Int? = null,
+    var viewers: Map<String, ViewerProgress> = emptyMap(),
+    var validator: String? = null,
+    @SerialName("watched") val legacyWatched: Boolean = false,
+    /** Legacy data without an owner stays local and blocks automatic deletion. */
     var unsyncedOffset: Int? = null,
     /** Paused by the storage limit; retried when space frees up or the limit changes. */
     var waitingForSpace: Boolean = false,
 ) {
     enum class State { QUEUED, PREPARING, DOWNLOADING, PAUSED, COMPLETED, FAILED }
 
+    val progress get() = viewers[viewerKey(serverID)]
+    val viewOffset get() = progress?.offset ?: legacyOffset.takeIf { viewerKey(serverID) == "local" }
+    val watched get() = progress?.watched ?: (viewerKey(serverID) == "local" && legacyWatched)
+    val pending get() = unsyncedOffset != null || viewers.values.any { it.pending }
+    fun expiredFor(owner: String, cutoff: Long): Boolean {
+        val saved = viewers[owner] ?: return false
+        return state == State.COMPLETED && !pending && saved.watched && saved.offset == 0 &&
+            (saved.completedAt ?: Long.MAX_VALUE) < cutoff
+    }
+
+    fun acknowledge(owner: String, revision: String): DownloadRecord {
+        val saved = viewers[owner]?.takeIf { it.revision == revision } ?: return this
+        return copy(viewers = viewers + (owner to saved.copy(pending = false)))
+    }
     val metadata: PlexMetadata
         get() = (parseObject(metadataJson)?.let(PlexMetadata::from) ?: PlexMetadata(ratingKey = ratingKey, title = "Download"))
             .copy(viewOffset = viewOffset, viewCount = if (watched) 1 else 0, playbackServerID = serverID, playbackMediaID = mediaID)
@@ -111,9 +147,50 @@ object DownloadManager {
     private val artDir: File get() = File(context.filesDir, "download-art").apply { mkdirs() }
     private val recordsFile: File get() = File(context.filesDir, "downloads.json")
 
+    private val writes = Channel<List<DownloadRecord>>(Channel.CONFLATED)
+    private val syncLock = Mutex()
+    private fun read(file: File) = runCatching {
+        LenientJson.decodeFromString(serializer, AtomicFile(file).readFully().decodeToString())
+    }.getOrNull()
+
+    private fun write(file: File, data: ByteArray) {
+        val target = AtomicFile(file)
+        val stream = target.startWrite()
+        try {
+            stream.write(data)
+            target.finishWrite(stream)
+        } catch (e: Exception) {
+            target.failWrite(stream)
+            throw e
+        }
+    }
+
     fun init(context: Context) {
         this.context = context.applicationContext
-        records = runCatching { LenientJson.decodeFromString(serializer, recordsFile.readText()) }.getOrDefault(emptyList())
+        val backup = File(context.filesDir, "downloads.previous.json")
+        val primary = read(recordsFile)
+        val recovered = primary ?: read(backup)
+        var canPersist = true
+        if (primary == null && recordsFile.exists()) {
+            if (!recordsFile.renameTo(File(context.filesDir, "downloads.invalid-" + UUID.randomUUID()))) {
+                // Leave the damaged file untouched; skip the writer but still load settings below.
+                AppState.actionError = "Cannot preserve damaged downloads inventory. Check available storage."
+                canPersist = false
+            }
+        }
+        if (canPersist) AppState.scope.launch(Dispatchers.IO) {
+            var previous = recovered
+            for (snapshot in writes) {
+                try {
+                    previous?.let { write(backup, LenientJson.encodeToString(serializer, it).encodeToByteArray()) }
+                    write(recordsFile, LenientJson.encodeToString(serializer, snapshot).encodeToByteArray())
+                    previous = snapshot
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) { AppState.actionError = "Could not save downloads. Check available storage." }
+                }
+            }
+        }
+        records = recovered.orEmpty()
             .map { if (it.state == DownloadRecord.State.DOWNLOADING || it.state == DownloadRecord.State.PREPARING) it.copy(state = DownloadRecord.State.QUEUED) else it }
         defaultQuality = runCatching { DownloadQuality.valueOf(Storage.string("downloadQuality") ?: "ORIGINAL") }.getOrDefault(DownloadQuality.ORIGINAL)
         allowCellular = Storage.bool("downloadAllowCellular")
@@ -131,8 +208,7 @@ object DownloadManager {
     fun updateFreeSpaceWithWatched(v: Boolean) { freeSpaceWithWatched = v; Storage.setString("downloads.freeWatched", "$v"); resumeWaitingForSpace() }
 
     private fun save() {
-        val snapshot = records
-        AppState.scope.launch(Dispatchers.IO) { runCatching { recordsFile.writeText(LenientJson.encodeToString(serializer, snapshot)) } }
+        writes.trySend(records)
     }
 
     private fun update(id: String, change: (DownloadRecord) -> DownloadRecord) {
@@ -173,7 +249,7 @@ object DownloadManager {
         if (record(serverID, item.ratingKey) != null) return
         val json = item.raw?.toString() ?: return
         val rec = DownloadRecord(UUID.randomUUID().toString(), serverID, item.ratingKey, json, quality,
-            mediaID = item.primaryMedia?.id, viewOffset = item.viewOffset, watched = item.isWatched)
+            mediaID = item.primaryMedia?.id, viewers = mapOf(viewerKey(serverID) to ViewerProgress(item.viewOffset ?: 0, item.isWatched, false)))
         records = records + rec
         save()
         pump()
@@ -224,7 +300,7 @@ object DownloadManager {
         var overBy = committedBytes(id) + bytes - cap
         if (overBy > 0 && freeSpaceWithWatched) {
             val candidates = records
-                .filter { it.id != id && it.state == DownloadRecord.State.COMPLETED && it.unsyncedOffset == null && isFullyWatched(it) }
+                .filter { it.id != id && it.state == DownloadRecord.State.COMPLETED && !it.pending && isFullyWatched(it) }
                 .sortedBy { it.addedAt }
             if (candidates.sumOf { it.totalBytes ?: 0 } >= overBy) {
                 val remove = mutableListOf<String>()
@@ -268,19 +344,24 @@ object DownloadManager {
     fun deleteAll() = records.map { it.id }.forEach(::delete)
 
     /** Watch position for a download, kept locally and sent to the server when it's reachable. */
-    fun saveProgress(serverID: String, ratingKey: String, offsetMs: Int, watched: Boolean) {
+    fun saveProgress(serverID: String, ratingKey: String, offsetMs: Int, watched: Boolean, owner: String) {
         val rec = record(serverID, ratingKey) ?: return
-        update(rec.id) { it.viewOffset = offsetMs; it.watched = it.watched || watched; it.unsyncedOffset = offsetMs; it }
+        val change = ViewerProgress(if (watched) 0 else offsetMs, watched, true,
+            if (watched) rec.viewers[owner]?.completedAt ?: System.currentTimeMillis() else null)
+        update(rec.id) { it.copy(viewers = it.viewers + (owner to change)) }
     }
 
-    suspend fun syncOfflineProgress() {
-        for (rec in records.filter { it.unsyncedOffset != null }) {
+    suspend fun syncOfflineProgress() = syncLock.withLock {
+        for (rec in records) {
+            val owner = viewerKey(rec.serverID)
+            val progress = rec.viewers[owner]?.takeIf { it.pending } ?: continue
             val api = ServerDirectory.api(rec.serverID) ?: continue
+            if (owner == "local" || !ServerDirectory.authorizes(api)) continue
             try {
-                if (rec.watched) api.scrobble(rec.ratingKey)
-                else api.data("/:/progress", listOf("key" to rec.ratingKey, "identifier" to "com.plexapp.plugins.library", "time" to "${rec.unsyncedOffset}", "state" to "stopped"))
-                update(rec.id) { it.unsyncedOffset = null; it }
-            } catch (_: Exception) {}
+                if (progress.watched) api.scrobble(rec.ratingKey)
+                else api.data("/:/progress", listOf("key" to rec.ratingKey, "identifier" to "com.plexapp.plugins.library", "time" to "${progress.offset}", "state" to "stopped"))
+                update(rec.id) { it.acknowledge(owner, progress.revision) }
+            } catch (e: CancellationException) { throw e } catch (_: Exception) {}
         }
     }
 
@@ -289,7 +370,7 @@ object DownloadManager {
         val days = removeWatchedAfterDays
         if (days <= 0) return
         val cutoff = System.currentTimeMillis() - days * 86_400_000L
-        records.filter { it.watched && !it.isAudio && it.state == DownloadRecord.State.COMPLETED && it.addedAt < cutoff }.forEach { delete(it.id) }
+        records.filter { it.expiredFor(viewerKey(it.serverID), cutoff) && !it.isAudio }.forEach { delete(it.id) }
     }
 
     private fun canRunNow(): Boolean {
@@ -313,23 +394,31 @@ object DownloadManager {
 
     /** Starts the next queued download, one at a time, in a foreground service. */
     fun pump() {
-        if (worker?.isActive == true) return
+        if (worker != null) return
         val next = records.firstOrNull { it.state == DownloadRecord.State.QUEUED } ?: run { DownloadService.stop(context); return }
         if (!canRunNow()) return
         DownloadService.start(context)
         current = next.id
-        worker = AppState.scope.launch {
+        val job = AppState.scope.launch(start = CoroutineStart.LAZY) {
             try { run(next.id) } catch (e: CancellationException) {
                 records.firstOrNull { it.id == next.id }?.let { if (it.state == DownloadRecord.State.DOWNLOADING || it.state == DownloadRecord.State.PREPARING) update(it.id) { r -> r.state = DownloadRecord.State.QUEUED; r } }
             } catch (e: ParkedForSpace) {
                 // Already paused with an explanation; it resumes when room is made.
             } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
                 update(next.id) { it.state = DownloadRecord.State.FAILED; it.error = e.message ?: "Download failed"; it }
             }
-            current = null
-            worker = null
-            if (canRunNow()) pump() else DownloadService.stop(context)
         }
+        worker = job
+        job.invokeOnCompletion {
+            AppState.scope.launch {
+                if (worker !== job) return@launch
+                current = null
+                worker = null
+                if (canRunNow()) pump() else DownloadService.stop(context)
+            }
+        }
+        job.start()
     }
 
     private suspend fun run(id: String) {
@@ -337,6 +426,7 @@ object DownloadManager {
         val api = ServerDirectory.api(rec.serverID)?.let { if (rec.serverID == AppState.selectedServerID) AppState.api ?: it else it } ?: throw PlexError.NoServer
         val item = rec.metadata
         downloadArt(api, item, id)
+        currentCoroutineContext().ensureActive()
         val media = item.primaryMedia
         // Jellyfin has no conversion queue: its downloads are always the original file.
         val direct = item.primaryPart?.key != null && (api.isJellyfin ||
@@ -391,45 +481,79 @@ object DownloadManager {
         return queue to itemID
     }
 
+    internal fun checkedRange(value: String?, start: Long): Pair<Long, Long> {
+        val parts = Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)").matchEntire(value.orEmpty())?.groupValues ?: throw PlexError.InvalidResponse
+        val end = parts[2].toLongOrNull() ?: throw PlexError.InvalidResponse
+        val total = parts[3].toLongOrNull() ?: throw PlexError.InvalidResponse
+        if (parts[1].toLongOrNull() != start || end < start || end >= total) throw PlexError.InvalidResponse
+        return end + 1 to total
+    }
+
     /** Resumable transfer: continues from what's on disk with a Range request. */
     private suspend fun transfer(url: String, token: String?, file: File, id: String) = withContext(Dispatchers.IO) {
-        val have = if (file.exists()) file.length() else 0L
-        val b = Request.Builder().url(url)
-        PlexClient.headers(token).forEach { (k, v) -> b.header(k, v) }
-        b.header("Accept", "*/*")
-        if (have > 0) b.header("Range", "bytes=$have-")
-        val client = Http.client.newBuilder().readTimeout(60, java.util.concurrent.TimeUnit.SECONDS).build()
-        client.newCall(b.build()).await().use { r ->
-            if (r.code == 503) throw PlexError.Unsupported("The server is busy. The download will try again.")
-            if (r.code !in setOf(200, 206)) throw PlexError.Http(r.code, null)
-            val resumed = r.code == 206
-            val start = if (resumed) have else 0L
-            val total = r.header("Content-Range")?.substringAfter("/")?.toLongOrNull() ?: r.body?.contentLength()?.takeIf { it > 0 }?.plus(start)
-            update(id) { it.totalBytes = total; it.receivedBytes = start; it }
-            if (total != null && !withContext(Dispatchers.Main) { makeRoom(id, total) }) throw ParkedForSpace()
-            val body = r.body ?: throw PlexError.InvalidResponse
-            RandomAccessFile(file, "rw").use { out ->
-                if (!resumed) out.setLength(0)
-                out.seek(start)
-                val buffer = ByteArray(256 * 1024)
-                var received = start
-                var lastUpdate = 0L
-                body.byteStream().use { input ->
-                    while (isActive) {
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        out.write(buffer, 0, n)
-                        received += n
-                        val now = System.currentTimeMillis()
-                        if (now - lastUpdate > 500) {
-                            lastUpdate = now
-                            val got = received
-                            withContext(Dispatchers.Main) { update(id) { it.receivedBytes = got; it } }
-                            DownloadService.progress(context, records.firstOrNull { it.id == id })
+        val saved = withContext(Dispatchers.Main) { records.firstOrNull { it.id == id } } ?: throw CancellationException()
+        var validator = saved.validator
+        var have = if (validator != null && file.exists()) file.length() else 0L
+        var expected = saved.totalBytes
+        if (have >= (expected ?: Long.MAX_VALUE)) have = 0
+        while (true) {
+            val b = Request.Builder().url(url)
+            PlexClient.headers(token).forEach { (k, v) -> b.header(k, v) }
+            b.header("Accept", "*/*")
+            if (have > 0) b.header("Range", "bytes=$have-").header("If-Range", requireNotNull(validator))
+            val client = Http.client.newBuilder().readTimeout(60, java.util.concurrent.TimeUnit.SECONDS).build()
+            client.newCall(b.build()).await().use { r ->
+                if (r.code == 503) throw PlexError.Unsupported("The server is busy. The download will try again.")
+                if (r.code !in setOf(200, 206)) throw PlexError.Http(r.code, null)
+                val resumed = r.code == 206
+                val start = if (resumed) have else 0L
+                val tag = r.header("ETag")?.takeUnless { it.startsWith("W/") } ?: r.header("Last-Modified")
+                val range = if (resumed) checkedRange(r.header("Content-Range"), start) else null
+                if (resumed && have > 0 && tag != null && tag != validator) throw PlexError.InvalidResponse
+                validator = if (resumed) tag ?: validator else tag
+                val total = range?.second ?: r.body?.contentLength()?.takeIf { it > 0 }
+                if (resumed && have > 0 && expected != null && expected != total) throw PlexError.InvalidResponse
+                expected = total
+                withContext(Dispatchers.Main) {
+                    update(id) { it.totalBytes = total; it.receivedBytes = start; it.validator = if (resumed) validator else null; it }
+                }
+                if (total != null && !withContext(Dispatchers.Main) { makeRoom(id, total) }) throw ParkedForSpace()
+                val body = r.body ?: throw PlexError.InvalidResponse
+                RandomAccessFile(file, "rw").use { out ->
+                    if (!resumed) {
+                        out.setLength(0)
+                        withContext(Dispatchers.Main) { update(id) { it.copy(validator = validator) } }
+                    }
+                    out.seek(start)
+                    val buffer = ByteArray(256 * 1024)
+                    var received = start
+                    var lastUpdate = 0L
+                    body.byteStream().use { input ->
+                        while (isActive) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            out.write(buffer, 0, n)
+                            received += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastUpdate > 500) {
+                                lastUpdate = now
+                                val got = received
+                                withContext(Dispatchers.Main) {
+                                    update(id) { it.receivedBytes = got; it }
+                                    DownloadService.progress(context, records.firstOrNull { it.id == id })
+                                }
+                            }
                         }
                     }
+                    if (!isActive) throw CancellationException()
+                    if (received == 0L || received != (range?.first ?: total ?: received) || out.length() != received) throw PlexError.InvalidResponse
+                    if (total == null || received == total) {
+                        withContext(Dispatchers.Main) { update(id) { it.copy(totalBytes = received, receivedBytes = received) } }
+                        return@withContext
+                    }
+                    if (validator == null) throw PlexError.InvalidResponse
+                    have = received
                 }
-                if (!isActive) throw CancellationException()
             }
         }
     }

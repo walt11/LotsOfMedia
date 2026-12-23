@@ -43,7 +43,7 @@ object CleanupSuggestions {
     private fun watched(r: DownloadRecord) = r.watched || ((r.metadata.viewCount ?: 0) > 0 && (r.viewOffset ?: 0) == 0)
 
     fun make(records: List<DownloadRecord>, now: Long = System.currentTimeMillis()): Map<Group, List<Suggestion>> {
-        val done = records.filter { it.state == DownloadRecord.State.COMPLETED && it.unsyncedOffset == null }
+        val done = records.filter { it.state == DownloadRecord.State.COMPLETED && !it.pending }
         fun size(rs: List<DownloadRecord>) = rs.sumOf { it.totalBytes ?: 0 }
         val out = mutableMapOf<Group, List<Suggestion>>()
         out[Group.WATCHED_VIDEOS] = done.filter { !it.isAudio && it.metadata.kind != Kind.EPISODE && watched(it) }

@@ -181,11 +181,23 @@ final class LiveTVStore {
             lastChannelID = Self.lastChannel(serverID: api.serverID)
             dvr = nil; channels = []; airings = [:]; rules = []; scheduled = []; loadedUntil = .distantPast
         }
-        let generation = contextGeneration
+        var generation = contextGeneration
         error = nil
         do {
             let found = try await api.liveDVRs().first(where: { !$0.epgIdentifier.isEmpty })
             guard generation == contextGeneration, !Task.isCancelled else { return }
+            if dvr?.key != found?.key || dvr?.epgIdentifier != found?.epgIdentifier {
+                contextGeneration = UUID()
+                generation = contextGeneration
+                guideRevision = UUID()
+                channels = []
+                airings = [:]
+                scheduled = []
+                rules = []
+                loadedUntil = .distantPast
+                loadingMore = false
+                isLoadingGuide = false
+            }
             guard let found else {
                 dvr = nil
                 channels = []
@@ -304,14 +316,17 @@ final class LiveTVStore {
     // MARK: Recording
 
     func refreshRecordings(api: PlexServerAPI) async {
-        if let r = try? await api.recordingRules(), matches(api), !Task.isCancelled { rules = r }
+        let generation = contextGeneration
+        let updatedRules = try? await api.recordingRules()
+        guard generation == contextGeneration, !Task.isCancelled else { return }
+        if let updatedRules, matches(api) { rules = updatedRules }
         if let list = try? await api.scheduledRecordings() {
-            guard !Task.isCancelled, ServerDirectory.shared.authorizes(api) else { return }
+            guard generation == contextGeneration, !Task.isCancelled, ServerDirectory.shared.authorizes(api) else { return }
             let sorted = list.sorted { ($0.airing?.beginsAt ?? .distantFuture) < ($1.airing?.beginsAt ?? .distantFuture) }
             if matches(api) { scheduled = sorted }
             noteRecordingProgress(sorted, serverID: api.serverID)
         }
-        guard !Task.isCancelled, ServerDirectory.shared.authorizes(api) else { return }
+        guard generation == contextGeneration, !Task.isCancelled, ServerDirectory.shared.authorizes(api) else { return }
         await setUpAutoDownloads(api: api)
     }
 

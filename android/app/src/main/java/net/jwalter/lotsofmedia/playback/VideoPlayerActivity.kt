@@ -96,7 +96,9 @@ import java.util.UUID
 
 /** Starts the full-screen video player. */
 object VideoLauncher {
-    class Request(val item: PlexMetadata, val api: PlexServerApi, val fromStart: Boolean, val queue: List<PlexMetadata>, val localFile: java.io.File?)
+    class Request(val item: PlexMetadata, val api: PlexServerApi, val fromStart: Boolean, val queue: List<PlexMetadata>, val localFile: java.io.File?) {
+        val owner = net.jwalter.lotsofmedia.downloads.viewerKey(api.serverID)
+    }
     var pending: Request? = null
 
     fun play(context: Context, item: PlexMetadata, api: PlexServerApi, fromStart: Boolean, queue: List<PlexMetadata>, localFile: java.io.File? = null) {
@@ -116,6 +118,7 @@ class VideoPlayerActivity : ComponentActivity(), VideoPlaybackControls {
     private var api: PlexServerApi? = null
     private var item by mutableStateOf<PlexMetadata?>(null)
     private var queue by mutableStateOf<List<PlexMetadata>>(emptyList())
+    private var progressOwner = "local"
     private var sessionID = UUID.randomUUID().toString()
     private var isTranscoding = false
     private var quality = StreamingQuality.ORIGINAL
@@ -140,6 +143,7 @@ class VideoPlayerActivity : ComponentActivity(), VideoPlaybackControls {
         val request = VideoLauncher.pending ?: run { finish(); return }
         VideoLauncher.pending = null
         api = request.api
+        progressOwner = request.owner
         queue = request.queue
         quality = AppState.effectiveVideoQuality
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -412,7 +416,7 @@ class VideoPlayerActivity : ComponentActivity(), VideoPlaybackControls {
         if (localFile != null) {
             val dur = player.duration.takeIf { it > 0 } ?: current.duration?.toLong() ?: 0
             net.jwalter.lotsofmedia.downloads.DownloadManager.saveProgress(current.playbackServerID ?: api.serverID, current.ratingKey,
-                time.toInt(), dur > 0 && time >= dur * 0.9)
+                time.toInt(), dur > 0 && time >= dur * 0.9, progressOwner)
             if (!AppState.isOnline) return
         }
         val duration = player.duration.takeIf { it > 0 } ?: current.duration?.toLong()

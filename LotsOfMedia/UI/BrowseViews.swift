@@ -348,11 +348,16 @@ struct LibrariesView: View {
         }
         .titleWithDownloadStatus("Library")
         .refreshable { await load() }
-        .task(id: app.api?.baseURL) { await load() }
+        .task(id: app.browseAPI?.baseURL) { await load() }
     }
 
     private func load() async {
-        guard let api = app.browseAPI else { return }
+        guard let api = app.browseAPI else {
+            sections = []
+            previews = [:]
+            loaded = true
+            return
+        }
         do {
             sections = try await api.sections().filter { mediaMode.includes(section: $0) }
             error = nil

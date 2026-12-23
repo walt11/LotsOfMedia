@@ -117,7 +117,14 @@ fun HomeScreen() {
         val api = AppState.browseAPI ?: return
         loading = true
         try {
+            val generation = AppState.sessionGeneration
+            val owner = AppState.currentUserID
             val (cw, loaded, deck) = api.homeAndDeck()
+            if (generation != AppState.sessionGeneration || owner != AppState.currentUserID || api.serverID != AppState.selectedServerID ||
+                !net.jwalter.lotsofmedia.plex.ServerDirectory.authorizes(api)) {
+                loading = false
+                return
+            }
             val watching = cw ?: continueWatching
             continueWatching = watching.filter(mode::includes)
             if (cw != null) WidgetSnapshot.save(AppState.context, cw.filter(MediaMode.WATCH::includes), api.serverID,

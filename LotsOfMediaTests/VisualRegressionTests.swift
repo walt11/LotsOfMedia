@@ -46,14 +46,43 @@ final class VisualRegressionTests: XCTestCase {
     }
 
     /// Shows `view`, waits for layout, and returns the recognized text in window points.
-    private func render<V: View>(_ view: V, name: String, size: CGSize? = nil,
+    private func render<V: View>(_ view: V, name: String, size: CGSize? = nil, selectedTab: String? = nil,
+                                 select: (() -> Void)? = nil,
                                  configure: (UIHostingController<V>) -> Void = { _ in }) async throws -> [Seen] {
         let host = UIHostingController(rootView: view)
         configure(host)
         if let size { window.frame = CGRect(origin: .zero, size: size) }
         window.rootViewController = host
         window.makeKeyAndVisible()
+        if let select {
+            // Mount the default tab before driving the binding, as on a real tab change.
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(250))
+            select()
+        }
         try await Task.sleep(for: .milliseconds(700))
+        if let selectedTab, window.traitCollection.horizontalSizeClass == .compact {
+            func tabBar(in view: UIView) -> UITabBar? {
+                guard !view.isHidden, view.alpha > 0.01 else { return nil }
+                if let bar = view as? UITabBar { return bar }
+                for child in view.subviews {
+                    if let found = tabBar(in: child) { return found }
+                }
+                return nil
+            }
+            var stable = 0
+            for _ in 0..<40 {
+                window.layoutIfNeeded()
+                let bars = navigationBars()
+                if tabBar(in: window)?.selectedItem?.title == selectedTab,
+                   !bars.isEmpty, bars.allSatisfy({ $0.layer.animationKeys()?.isEmpty != false }) {
+                    stable += 1
+                    if stable == 3 { break }
+                } else { stable = 0 }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertEqual(tabBar(in: window)?.selectedItem?.title, selectedTab, "Wrong selected tab in \(name)")
+        }
         window.layoutIfNeeded()
         let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
             window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
@@ -79,7 +108,14 @@ final class VisualRegressionTests: XCTestCase {
 
     private func navigationBars() -> [UINavigationBar] {
         func all(_ v: UIView) -> [UIView] { v.subviews.flatMap { [$0] + all($0) } }
-        return all(window).compactMap { $0 as? UINavigationBar }.filter { !$0.isHidden && $0.alpha > 0 }
+        return all(window).compactMap { $0 as? UINavigationBar }.filter { bar in
+            var ancestor: UIView? = bar
+            while let view = ancestor {
+                if view.isHidden || view.alpha <= 0.01 { return false }
+                ancestor = view.superview
+            }
+            return window.bounds.intersects(bar.convert(bar.bounds, to: window))
+        }
     }
 
     /// The page heading is drawn, near the top, fully on screen, aligned to the content margin.
@@ -131,8 +167,10 @@ final class VisualRegressionTests: XCTestCase {
         for mode in MediaMode.allCases {
             let app = tabsApp(mode: mode)
             for (tab, heading) in [(AppState.Tab.home, mode.title), (.library, "Library"), (.search, "Search"), (.downloads, "Downloads")] {
-                app.selectedTab = tab
-                let seen = try await render(environment(MainTabView(), app: app), name: "\(mode.title)-\(tab)")
+                app.selectedTab = .home
+                let seen = try await render(environment(MainTabView(), app: app), name: "\(mode.title)-\(tab)",
+                                            selectedTab: tab == .home ? "Home" : heading,
+                                            select: { app.selectedTab = tab })
                 assertDetail(heading, in: seen)
                 assertNothingClipped(seen)
                 // The Listen/Watch switch lives in Home's title only; other tabs stay uncluttered.

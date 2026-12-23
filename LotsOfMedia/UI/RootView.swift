@@ -6,6 +6,7 @@ struct RootView: View {
     @Environment(AppState.self) private var app
     @Environment(DownloadManager.self) private var downloads
     /// "Who's Watching?", once per launch (see `WhoIsWatching`).
+    @State private var linkedItem: PlexMetadata?
     @State private var askWhoIsWatching = false
     @State private var askedWhoIsWatching = false
 
@@ -20,6 +21,15 @@ struct RootView: View {
         .sheet(item: Binding(get: { app.downloadPreview }, set: { app.downloadPreview = $0 })) { item in
             DownloadPreviewView(item: item, quality: DownloadQuality.choices(for: item).contains(downloads.defaultQuality) ? downloads.defaultQuality : .original)
         }
+        .sheet(item: $linkedItem) { item in
+            NavigationStack {
+                ItemDetailView(ratingKey: item.ratingKey, fallbackTitle: item.title)
+                    .withRoutes()
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { linkedItem = nil } } }
+            }
+        }
+        .onChange(of: app.mediaOwnerID) { linkedItem = nil }
+        .onChange(of: app.selectedServerID) { linkedItem = nil }
         .onOpenURL { url in Task { await open(url) } }
         .fullScreenCover(isPresented: $askWhoIsWatching) { UserPickerView() }
         .onChange(of: app.canSwitchUsers, initial: true) { _, can in
@@ -61,7 +71,8 @@ struct RootView: View {
         }
         guard let api = await connectedAPI(), link.server == nil || api.serverID == link.server,
               let item = try? await api.metadata(link.key), !Task.isCancelled, app.selectedServerID == api.serverID, ServerDirectory.shared.authorizes(api) else { return }
-        if item.isPlayableVideo { app.play(item) }
+        if link.action == "item" { linkedItem = item }
+        else if item.isPlayableVideo { app.play(item) }
     }
 
     /// The live connection, waiting up to 10 seconds for one that's under way (just launched).

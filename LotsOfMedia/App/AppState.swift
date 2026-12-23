@@ -243,8 +243,18 @@ final class AppState {
         do {
             let discovered = try await PlexAccount.servers(token: token)
             guard generation == sessionGeneration, token == accountToken else { return false }
+            let previous = selectedServer
             ServerDirectory.shared.setDiscovered(discovered)
             servers = ServerDirectory.shared.servers
+            let next = selectedServer ?? servers.first(where: \.owned) ?? servers.first
+            if selectedServerID != next?.id || previous?.accessToken != next?.accessToken ||
+                previous?.connections != next?.connections || (api != nil && api?.token != next?.accessToken) {
+                connectTask?.cancel()
+                connectTask = nil
+                select(serverID: next?.id)
+                contentVersion += 1
+                if next != nil { await connect() }
+            }
             return true
         } catch {
             guard generation == sessionGeneration else { return false }

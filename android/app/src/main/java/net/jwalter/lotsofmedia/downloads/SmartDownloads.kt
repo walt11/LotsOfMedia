@@ -37,6 +37,8 @@ object SmartDownloads {
 
     var rules by mutableStateOf<List<SmartDownloadRule>>(emptyList()); private set
     var isRefreshing by mutableStateOf(false); private set
+    private var revision = 0L
+    private var refreshAgain = false
     private var loaded = false
 
     private val file get() = File(AppState.context.filesDir, "smart-downloads.json")
@@ -66,7 +68,10 @@ object SmartDownloads {
         persist()
     }
 
-    private fun persist() { runCatching { file.writeText(LenientJson.encodeToString(rules)) } }
+    private fun persist() {
+        revision++
+        runCatching { file.writeText(LenientJson.encodeToString(rules)) }
+    }
 
     private fun kotlinx.coroutines.CoroutineScope.launchRefresh(id: String?) { launch { refresh(id) } }
 
@@ -74,7 +79,8 @@ object SmartDownloads {
 
     suspend fun refresh(only: String? = null) {
         load()
-        if (isRefreshing) return
+        if (isRefreshing) { refreshAgain = true; return }
+        val initial = revision
         isRefreshing = true
         try {
             val userID = AppState.currentUserID
@@ -88,11 +94,12 @@ object SmartDownloads {
                     leaves = runCatching { api.allLeaves(rule.showRatingKey) }.getOrNull()
                     if (userID != AppState.currentUserID || !ServerDirectory.authorizes(api)) return
                 }
+                if (revision != initial) return
                 if (rule.deleteWatched) {
                     val watchedOnServer = (leaves ?: emptyList()).filter { (it.viewCount ?: 0) > 0 && (it.viewOffset ?: 0) == 0 }.map { it.ratingKey }.toSet()
                     DownloadManager.records.filter {
                         it.serverID == rule.serverID && it.metadata.grandparentRatingKey == rule.showRatingKey &&
-                            it.state == DownloadRecord.State.COMPLETED && it.unsyncedOffset == null
+                            it.state == DownloadRecord.State.COMPLETED && !it.pending
                     }.forEach { rec ->
                         val watchedLocally = rec.watched && (rec.viewOffset ?: 0) == 0
                         if (rec.ratingKey in watchedOnServer || watchedLocally) DownloadManager.delete(rec.id)
@@ -105,6 +112,10 @@ object SmartDownloads {
             }
         } finally {
             isRefreshing = false
+            if (refreshAgain || revision != initial) {
+                refreshAgain = false
+                refreshSoon()
+            }
         }
     }
 }

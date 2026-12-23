@@ -57,7 +57,7 @@ data class WidgetSnapshot(val serverID: String?, val userID: String?, val items:
         }.getOrNull()
 
         /** Saves the items in progress and refreshes any widgets on the Home Screen. */
-        fun save(context: Context, items: List<PlexMetadata>, serverID: String?, userID: String?,
+        @Synchronized fun save(context: Context, items: List<PlexMetadata>, serverID: String?, userID: String?,
                  imageUrl: (String?) -> String?) {
             val snapshot = WidgetSnapshot(serverID, userID, items.filter { it.progress != null }.take(6).map { m ->
                 val episode = m.kind == Kind.EPISODE
@@ -74,8 +74,9 @@ data class WidgetSnapshot(val serverID: String?, val userID: String?, val items:
         }
 
         /** Signing out or switching servers: the previous items must not linger. */
-        fun clear(context: Context) {
-            if (file(context).delete()) ContinueWatchingWidget.refresh(context)
+        @Synchronized fun clear(context: Context) {
+            file(context).delete()
+            ContinueWatchingWidget.refresh(context)
         }
 
         fun link(action: String, ratingKey: String, server: String?, user: String?): Uri =
@@ -103,7 +104,11 @@ class ContinueWatchingWidget : AppWidgetProvider() {
                 val images = items.map { item ->
                     async { item.imageUrl?.let { url -> withTimeoutOrNull(4000) { runCatching { image(url) }.getOrNull() } } }
                 }.awaitAll()
-                for (id in ids) manager.updateAppWidget(id, views(context, manager.getAppWidgetOptions(id), snapshot, items, images))
+                synchronized(WidgetSnapshot.Companion) {
+                    if (snapshot == WidgetSnapshot.load(context)) {
+                        for (id in ids) manager.updateAppWidget(id, views(context, manager.getAppWidgetOptions(id), snapshot, items, images))
+                    }
+                }
             } finally {
                 pending.finish()
             }

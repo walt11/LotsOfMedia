@@ -131,17 +131,21 @@ final class TVSession {
         let gen = generation
         guard let session = try? await PlexAccount.prepareSession(token: token), gen == generation else { return }
         user = session.user
-        ServerDirectory.shared.setDiscovered(session.servers)
+        await reconcile(session.servers, reconnect: reconnectIfNeeded)
+    }
+
+    private func reconcile(_ discovered: [PlexServer], reconnect: Bool) async {
+        let previous = selectedServer
+        ServerDirectory.shared.setDiscovered(discovered)
         servers = ServerDirectory.shared.servers
-        guard reconnectIfNeeded else { return }
-        // plex.tv had something newer than the connection just made with last time's details.
-        let needsReconnect: Bool
-        switch status {
-        case .failed: needsReconnect = true
-        case .connected: needsReconnect = api?.token != selectedServer?.accessToken
-        default: needsReconnect = false
-        }
-        if needsReconnect { await connect() }
+        let next = selectedServer
+        let changed = previous?.id != next?.id || previous?.accessToken != next?.accessToken ||
+            previous?.connections != next?.connections || (api != nil && api?.token != next?.accessToken)
+        selectedServerID = next?.id
+        if changed { beginIdentityChange() }
+        guard reconnect, next != nil else { return }
+        if changed { await connect() }
+        else if case .failed = status { await connect() }
     }
 
     func signIn(token newToken: String) async throws {
@@ -207,8 +211,7 @@ final class TVSession {
         let discovered = try await PlexAccount.servers(token: token)
         try Task.checkCancellation()
         guard gen == generation else { throw CancellationError() }
-        ServerDirectory.shared.setDiscovered(discovered)
-        servers = ServerDirectory.shared.servers
+        await reconcile(discovered, reconnect: true)
     }
 
     /// Verify the address the viewer entered, then use that same connection. Racing

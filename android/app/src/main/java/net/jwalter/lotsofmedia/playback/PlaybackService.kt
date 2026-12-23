@@ -60,7 +60,17 @@ object AutoLibrary : MediaLibraryService.MediaLibrarySession.Callback {
     private const val LIMIT = 500
 
     /** Song lists already shown, so choosing one plays the rest of its list after it. */
-    private val contexts = HashMap<String, List<Pair<PlexMetadata, String>>>()
+    private val owner get() = Triple(AppState.sessionGeneration, AppState.currentUserID, AppState.selectedServerID)
+    private data class Snapshot(val owner: Triple<java.util.UUID, String?, String?>, val tracks: List<Pair<PlexMetadata, String>>)
+    private val contexts = LinkedHashMap<String, Snapshot>()
+    private val searches = LinkedHashMap<Pair<MediaSession.ControllerInfo, String>, String>()
+    private fun remember(context: String, tracks: List<Pair<PlexMetadata, String>>): String {
+        val id = "$context:${java.util.UUID.randomUUID()}"
+        contexts[id] = Snapshot(owner, tracks.toList())
+        while (contexts.size > 64) contexts.remove(contexts.keys.first())
+        return id
+    }
+    private fun tracks(id: String) = contexts[id]?.takeIf { it.owner == owner }?.tracks.orEmpty()
     private var hubs: List<net.jwalter.lotsofmedia.plex.PlexHub> = emptyList()
 
     private fun <T> future(block: suspend () -> T): ListenableFuture<T> {
@@ -93,14 +103,15 @@ object AutoLibrary : MediaLibraryService.MediaLibrarySession.Callback {
     override fun onGetItem(session: MediaLibraryService.MediaLibrarySession, browser: MediaSession.ControllerInfo,
                            mediaId: String): ListenableFuture<LibraryResult<MediaItem>> {
         val song = song(mediaId)
-        val item = song?.let { (m, sid, i) -> track(m, sid, mediaId.substringBeforeLast('|'), i) } ?: folder(mediaId, mediaId)
+        val item = song?.let { (m, sid, i) -> track(m, sid, mediaId.removePrefix("t|").substringBeforeLast('|'), i) } ?: folder(mediaId, mediaId)
         return Futures.immediateFuture(LibraryResult.ofItem(item, null))
     }
 
     override fun onGetChildren(session: MediaLibraryService.MediaLibrarySession, browser: MediaSession.ControllerInfo,
                                parentId: String, page: Int, pageSize: Int,
                                params: MediaLibraryService.LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = future {
-        val all = runCatching { children(parentId) }.getOrDefault(emptyList())
+        val before = owner
+        val all = runCatching { children(parentId) }.getOrDefault(emptyList()).takeIf { before == owner }.orEmpty()
         val from = (page * pageSize).coerceAtMost(all.size)
         val to = (from + pageSize).coerceAtMost(all.size)
         LibraryResult.ofItemList(ImmutableList.copyOf(if (pageSize in 1 until Int.MAX_VALUE) all.subList(from, to) else all), params)
@@ -159,15 +170,15 @@ object AutoLibrary : MediaLibraryService.MediaLibrarySession.Callback {
         .map { it.metadata to it.serverID }
 
     private fun songs(context: String, list: List<Pair<PlexMetadata, String>>): List<MediaItem> {
-        contexts[context] = list
-        return list.mapIndexed { i, (m, sid) -> track(m, sid, context, i) }
+        val key = remember(context, list)
+        return list.mapIndexed { i, (m, sid) -> track(m, sid, key, i) }
     }
 
     private fun song(mediaId: String): Triple<PlexMetadata, String, Int>? {
         if (!mediaId.startsWith("t|")) return null
         val context = mediaId.removePrefix("t|").substringBeforeLast('|')
         val i = mediaId.substringAfterLast('|').toIntOrNull() ?: return null
-        val (m, sid) = contexts[context]?.getOrNull(i) ?: return null
+        val (m, sid) = tracks(context).getOrNull(i) ?: return null
         return Triple(m, sid, i)
     }
 
@@ -178,8 +189,10 @@ object AutoLibrary : MediaLibraryService.MediaLibrarySession.Callback {
         val first = mediaItems.getOrNull(startIndex.coerceAtLeast(0)) ?: mediaItems.firstOrNull()
         val id = first?.mediaId.orEmpty()
         val context = id.removePrefix("t|").substringBeforeLast('|')
-        val list = if (id.startsWith("t|")) contexts[context] ?: emptyList() else emptyList()
-        val start = song(id)?.third ?: 0
+        val list = if (id.startsWith("t|")) tracks(context) else emptyList()
+        val start = song(id)?.third ?: if (id.startsWith("t|")) {
+            return@future MediaSession.MediaItemsWithStartPosition(emptyList(), 0, 0)
+        } else 0
         if (list.isEmpty()) {
             // Not ours (a resumption request, say): play what was asked for as is.
             MediaSession.MediaItemsWithStartPosition(mediaItems.filter { it.localConfiguration != null }, startIndex, startPositionMs)
@@ -199,23 +212,32 @@ object AutoLibrary : MediaLibraryService.MediaLibrarySession.Callback {
 
     // MARK: Search
 
-    private var lastSearch: List<Pair<PlexMetadata, String>> = emptyList()
+
 
     override fun onSearch(session: MediaLibraryService.MediaLibrarySession, browser: MediaSession.ControllerInfo, query: String,
                           params: MediaLibraryService.LibraryParams?): ListenableFuture<LibraryResult<Void>> = future {
         val api = api()
-        lastSearch = api?.let {
+        val before = owner
+        val key = browser to query
+        val request = java.util.UUID.randomUUID().toString()
+        searches[key] = request
+        while (searches.size > 32) searches.remove(searches.keys.first())
+        val results = api?.let {
             runCatching { it.search(query) }.getOrDefault(emptyList()).flatMap { h -> h.metadata }
                 .filter { m -> m.kind == Kind.TRACK }.distinctBy { m -> m.ratingKey }.take(60).map { m -> m to serverID }
         } ?: emptyList()
-        session.notifySearchResultChanged(browser, query, lastSearch.size, params)
+        if (before == owner && searches[key] == request) {
+            searches[key] = remember("search", results)
+            session.notifySearchResultChanged(browser, query, results.size, params)
+        }
         LibraryResult.ofVoid()
     }
 
     override fun onGetSearchResult(session: MediaLibraryService.MediaLibrarySession, browser: MediaSession.ControllerInfo,
                                    query: String, page: Int, pageSize: Int,
                                    params: MediaLibraryService.LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
-        val all = songs("search", lastSearch)
+        val key = searches[browser to query].orEmpty()
+        val all = tracks(key).mapIndexed { i, (m, sid) -> track(m, sid, key, i) }
         val from = (page * pageSize).coerceAtMost(all.size)
         val to = (from + pageSize).coerceAtMost(all.size)
         return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(all.subList(from, to)), params))

@@ -54,16 +54,27 @@ final class SmartDownloads {
         persist()
     }
 
+    private var revision = UUID()
+    private var refreshAgain = false
+
     private func persist() {
+        revision = UUID()
         if let data = try? JSONEncoder().encode(rules) {
             try? data.write(to: Self.fileURL, options: .atomic)
         }
     }
 
     func refresh(only ruleID: String? = nil) async {
-        guard !isRefreshing else { return }
+        guard !isRefreshing else { refreshAgain = true; return }
+        let initial = revision
         isRefreshing = true
-        defer { isRefreshing = false }
+        defer {
+            isRefreshing = false
+            if refreshAgain || initial != revision {
+                refreshAgain = false
+                Task { await refresh() }
+            }
+        }
         let manager = DownloadManager.shared
         let userID = manager.activeUserID
         // Push offline progress first so "watched" is accurate and nothing unsynced is deleted.
@@ -77,6 +88,7 @@ final class SmartDownloads {
                 guard userID == manager.activeUserID, ServerDirectory.shared.authorizes(api) else { return }
             }
 
+            guard initial == revision, !Task.isCancelled else { return }
             if rule.deleteWatched {
                 let watchedOnServer = Set((leaves ?? []).filter { ($0.viewCount ?? 0) > 0 && ($0.viewOffset ?? 0) == 0 }.map(\.ratingKey))
                 let showRecords = manager.records.filter {

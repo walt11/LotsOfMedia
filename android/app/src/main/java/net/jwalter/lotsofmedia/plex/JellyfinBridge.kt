@@ -284,7 +284,7 @@ class JellyfinBridge(private val api: PlexServerApi) {
             get && match("library/sections/*/decade").also { c = it } != null -> {
                 val filters = obj("/Items/Filters", listOf("ParentId" to c!![0], "userId" to userID))
                 val years = (filters["Years"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content?.toIntOrNull() }.orEmpty()
-                val decades = years.map { it / 10 * 10 }.toSortedSet().reversed()
+                val decades = years.map { it / 10 * 10 }.distinct().sortedDescending()
                 container(mapOf("Directory" to decades.map { mapOf("key" to "$it", "title" to "${it}s") }))
             }
             get && match("library/sections/*/firstCharacter") != null -> container(mapOf("Directory" to emptyList<Any>()))

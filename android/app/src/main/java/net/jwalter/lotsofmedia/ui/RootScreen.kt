@@ -103,6 +103,12 @@ fun RootScreen() {
 }
 
 /** Retains each mode's and tab's back stack while another is showing. */
+internal fun openLinkedItem(item: net.jwalter.lotsofmedia.plex.PlexMetadata) {
+    val mode = AppState.mediaMode
+    AppState.selectTab(Tab.HOME, mode)
+    Stacks.of(mode, Tab.HOME).apply { popToRoot(); push(item.route()) }
+}
+
 private object Stacks {
     private val map = mutableMapOf<Pair<MediaMode, Tab>, Navigator>()
     fun of(mode: MediaMode, tab: Tab) = map.getOrPut(mode to tab) { Navigator() }

@@ -199,11 +199,23 @@ object LiveTVStore {
             recentChannelIDs = recentChannels(api.serverID)
             lastChannelID = lastChannel(api.serverID)
         }
-        val generation = contextGeneration
+        var generation = contextGeneration
         error = null
         try {
             val found = api.liveDVRs().firstOrNull { it.epgIdentifier.isNotEmpty() }
             if (generation != contextGeneration) return
+            if (dvr?.key != found?.key || dvr?.epgIdentifier != found?.epgIdentifier) {
+                contextGeneration = UUID.randomUUID()
+                generation = contextGeneration
+                guideRevision = UUID.randomUUID()
+                channels = emptyList()
+                airings = emptyMap()
+                rules = emptyList()
+                scheduled = emptyList()
+                loadedUntil = 0
+                isLoadingGuide = false
+                loadingMore = false
+            }
             if (found == null) {
                 dvr = null; channels = emptyList(); airings = emptyMap(); loadedUntil = 0
                 guideRevision = UUID.randomUUID()
@@ -314,13 +326,17 @@ object LiveTVStore {
     // MARK: Recording
 
     suspend fun refreshRecordings(api: PlexServerApi) {
-        runCatching { api.recordingRules() }.getOrNull()?.let { if (matches(api)) rules = it }
+        val generation = contextGeneration
+        val updatedRules = runCatching { api.recordingRules() }.getOrNull()
+        if (generation != contextGeneration) return
+        if (updatedRules != null && matches(api)) rules = updatedRules
         runCatching { api.scheduledRecordings() }.getOrNull()?.let { list ->
+            if (generation != contextGeneration) return
             val sorted = list.sortedBy { it.airing?.beginsAt ?: Long.MAX_VALUE }
             if (matches(api)) scheduled = sorted
             noteRecordingProgress(sorted, api.serverID)
         }
-        setUpAutoDownloads(api)
+        if (generation == contextGeneration) setUpAutoDownloads(api)
     }
 
     suspend fun record(option: RecordingOption, prefs: Map<String, String>, airing: LiveAiring, autoDownload: Int?, api: PlexServerApi) {
@@ -477,6 +493,10 @@ object Notifier {
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle(title).setContentText(body).setAutoCancel(true)
             .build()
-        runCatching { NotificationManagerCompat.from(context).notify(id.hashCode(), n) }
+        try {
+            NotificationManagerCompat.from(context).notify(id.hashCode(), n)
+        } catch (_: SecurityException) {
+            // The viewer can revoke permission between the check and delivery.
+        }
     }
 }

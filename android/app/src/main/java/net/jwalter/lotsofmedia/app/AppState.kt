@@ -130,7 +130,8 @@ object AppState {
             return streamingQuality
         }
 
-    private var sessionGeneration = UUID.randomUUID()
+    internal var sessionGeneration = UUID.randomUUID()
+        private set
     private var checkingSignIn = false
     private var connectJob: Job? = null
     private var lastContentRefresh = System.currentTimeMillis()
@@ -232,6 +233,7 @@ object AppState {
 
     private fun commitSession(token: String, user: PlexUser, discovered: List<PlexServer>) {
         sessionGeneration = UUID.randomUUID()
+        WidgetSnapshot.clear(context)
         connectJob?.cancel()
         connectJob = null
         AudioPlayer.stop()
@@ -377,8 +379,10 @@ object AppState {
     }
 
     private fun applyUser(u: PlexUser) {
+        val owner = u.uuid ?: u.id?.let { "plex-id:$it" }
+        if (currentUserID != owner) WidgetSnapshot.clear(context)
         user = u
-        (u.uuid ?: u.id?.let { "plex-id:$it" })?.let { Storage.setString("currentUserUUID", it) }
+        Storage.setString("currentUserUUID", owner)
     }
 
     suspend fun loadHomeUsers() {

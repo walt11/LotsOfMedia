@@ -21,7 +21,7 @@ class MainActivity : ComponentActivity() {
         if (BuildConfig.DEBUG && intent.getBooleanExtra("autoProbe", false)) runCatching {
             Class.forName("net.jwalter.lotsofmedia.AutoProbe").getMethod("start", android.content.Context::class.java).invoke(null, applicationContext)
         }
-        if (savedInstanceState == null) net.jwalter.lotsofmedia.app.LinkRouter.open(intent?.data)
+        if (savedInstanceState == null) net.jwalter.lotsofmedia.app.LinkRouter.handle(intent)
         lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) { AppState.refreshContentIfStale() }
         })
@@ -31,6 +31,6 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        net.jwalter.lotsofmedia.app.LinkRouter.open(intent.data)
+        net.jwalter.lotsofmedia.app.LinkRouter.handle(intent)
     }
 }
